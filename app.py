@@ -1,9 +1,9 @@
 import streamlit as st
 from archive_engine import wayback
-import requests, json, re, concurrent.futures, time
+import requests, json, re, concurrent.futures, time, queue
 from urllib.parse import urlparse
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 7.2 beta')
+st.title('🔎 Buscador Antiguo 7.3 beta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(2016,2024))
@@ -61,11 +61,47 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     d=domain.strip().lower()
     if not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}',d): st.error('Introduce un dominio válido.');st.stop()
     st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
-    with st.spinner('Recorriendo los índices por lotes… puede tardar varios minutos'):
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            futures={pool.submit(query,s,d,a,b):s for s in ['Wayback Machine','Arquivo.pt']}
-            for f in concurrent.futures.as_completed(futures):
-                rows,msg=f.result();st.session_state.rows.extend(rows);st.session_state.errors.append(f'{futures[f]}: {len(rows)} registros · {msg}')
+    events=queue.Queue()
+    tasks=[('Wayback Machine',y,y) for y in range(b,a-1,-1)] if experimental else [('Wayback Machine',a,b)]
+    tasks.append(('Arquivo.pt',a,b))
+    def worker(source,lo,hi):
+        try:
+            if source=='Wayback Machine' and experimental:
+                for kind,item in wayback(d,lo,hi):
+                    events.put((kind,item))
+            else:
+                found,msg=query(source,d,lo,hi)
+                for item in found: events.put(('image',item))
+                events.put(('note',f'{source}: {msg}'))
+        except Exception as e:
+            events.put(('error',f'{source} {lo}: {e}'))
+        finally:
+            events.put(('done',f'{source} {lo}–{hi}'))
+    status=st.empty()
+    progress=st.progress(0)
+    preview=st.container()
+    seen=set(); done=0; shown=0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        for task in tasks: pool.submit(worker,*task)
+        while done<len(tasks):
+            try: kind,item=events.get(timeout=1)
+            except queue.Empty:
+                status.info(f'Buscando… {len(seen)} registros encontrados · {done}/{len(tasks)} consultas terminadas')
+                continue
+            if kind=='image' and item not in seen:
+                seen.add(item); st.session_state.rows.append(item)
+                if shown<20:
+                    with preview:
+                        if shown==0: st.subheader('Primeras capturas encontradas')
+                        if shown%2==0: cols=st.columns(2)
+                        with cols[shown%2]:
+                            st.image(item[3]); st.caption(f'{item[0]} · {item[1][:8]}')
+                    shown+=1
+            elif kind in ('error','note'): st.session_state.errors.append(item)
+            elif kind=='done':
+                done+=1; progress.progress(done/len(tasks))
+            status.info(f'Buscando… {len(seen)} registros encontrados · {done}/{len(tasks)} consultas terminadas')
+    status.success(f'Búsqueda terminada: {len(seen)} registros. Consulta todas las páginas debajo.')
 for msg in st.session_state.get('errors',[]): st.write(msg)
 if 'rows' in st.session_state:
     rows=list(dict.fromkeys(st.session_state.rows))

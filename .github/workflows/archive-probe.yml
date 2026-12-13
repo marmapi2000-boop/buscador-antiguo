@@ -1,0 +1,38 @@
+name: Archive connectivity tests
+on:
+  push:
+    branches: [pruebas-recuperacion-7-2]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python -m py_compile app.py
+      - name: Probe public archive indexes
+        run: |
+          python - <<'PY'
+          import requests
+          tests = [
+            ('Wayback', 'https://web.archive.org/cdx/search/cdx', {'url':'skinography.net','matchType':'domain','from':'2016','to':'2024','output':'json','limit':10}),
+            ('Arquivo', 'https://arquivo.pt/wayback/cdx', {'url':'skinography.net','matchType':'domain','from':'2016','to':'2024','output':'json','limit':10}),
+            ('Common Crawl', 'https://index.commoncrawl.org/CC-MAIN-2023-50-index', {'url':'*.skinography.net/*','output':'json','pageSize':1,'showNumPages':'true'})
+          ]
+          failed = []
+          for name, url, params in tests:
+              try:
+                  r = requests.get(url, params=params, timeout=45)
+                  print(name, r.status_code, r.text[:1500], flush=True)
+                  r.raise_for_status()
+              except Exception as e:
+                  print(name, type(e).__name__, str(e), flush=True)
+                  failed.append(name)
+          if failed:
+              raise SystemExit('Failed providers: '+', '.join(failed))
+          PY

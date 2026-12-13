@@ -163,6 +163,62 @@ def query(source,domain,a,b):
         return out,'Fin de resultados devueltos por el proveedor'
     except Exception as e: return out,f'Consulta incompleta: {type(e).__name__}: {e}'
 
+explore=st.checkbox('Explorar galerías enlazadas (experimental)',value=False)
+def explore_archived(target,a,b):
+    from html.parser import HTMLParser
+    from urllib.parse import urljoin
+    from collections import deque
+    class Parser(HTMLParser):
+        def __init__(self):
+            super().__init__(); self.images=[]; self.links=[]
+        def handle_starttag(self,tag,attrs):
+            d=dict(attrs)
+            if tag in ('img','source'):
+                for k in ('src','data-src','data-original'):
+                    if d.get(k): self.images.append(d[k])
+                for k in ('srcset','data-srcset'):
+                    for part in (d.get(k) or '').split(','):
+                        if part.strip(): self.images.append(part.strip().split()[0])
+            if tag=='a' and d.get('href'): self.links.append(d['href'])
+    endpoint='https://web.archive.org/cdx/search/cdx'
+    host=urlparse('https://'+target).hostname
+    queue=deque(['https://'+target]); visited=set(); found={}; failures=0
+    session=requests.Session()
+    session.headers['User-Agent']='BuscadorAntiguo/6.2'
+    def original(base,ref):
+        u=urljoin(base,ref)
+        m=re.match(r'https?://web\.archive\.org/web/\d+(?:[a-z_]+)?/(https?://.*)',u)
+        return m.group(1) if m else u
+    while queue:
+        page=queue.popleft()
+        if page in visited: continue
+        visited.add(page)
+        try:
+            resp=session.get(endpoint,params={'url':page,'matchType':'exact','from':a,'to':b,'output':'json','fl':'timestamp,original','filter':['statuscode:200','mimetype:text/html'],'collapse':'digest'},timeout=25)
+            resp.raise_for_status()
+            captures=resp.json() if resp.text.strip() else []
+            for t,u in captures[1:]:
+                try:
+                    replay='https://web.archive.org/web/'+t+'id_/'+u
+                    rr=session.get(replay,timeout=25);rr.raise_for_status()
+                    if 'text/html' not in rr.headers.get('Content-Type',''): continue
+                    p=Parser();p.feed(rr.text)
+                    for ref in p.images+p.links:
+                        img=original(u,ref)
+                        if urlparse(img).scheme not in ('http','https'): continue
+                        if ref in p.images or re.search(r'\.(?:jpg|jpeg|png|gif|webp|avif)(?:$|\?)',img,re.I):
+                            found.setdefault(img,('Wayback Machine',t,img,'https://web.archive.org/web/'+t+'id_/'+img))
+                        elif ref in p.links:
+                            parsed=urlparse(img)
+                            if (parsed.hostname or '').removeprefix('www.')==(host or '').removeprefix('www.') and re.search(r'galer|gallery|album|portfolio|/fp\d+|[?&]page=',img,re.I):
+                                if re.search(r'logout|login|delete|register',img,re.I): continue
+                                img=img.split('#')[0]
+                                if img not in visited: queue.append(img)
+                except Exception: failures+=1
+                time.sleep(.3)
+        except Exception: failures+=1
+    return list(found.values()),f'Exploración: {len(visited)} páginas consultadas, {len(found)} referencias de imágenes no verificadas, {failures} errores'
+
 if st.button('Buscar fotografías archivadas',type='primary'):
     raw=domain.strip()
     try:
@@ -181,6 +237,11 @@ if st.button('Buscar fotografías archivadas',type='primary'):
             futures={pool.submit(query,s,d,a,b):s for s in ['Wayback Machine','Arquivo.pt']}
             for f in concurrent.futures.as_completed(futures):
                 rows,msg=f.result();st.session_state.rows.extend(rows);st.session_state.errors.append(f'{futures[f]}: {len(rows)} registros · {msg}')
+    if explore:
+        with st.spinner('Explorando páginas y galerías públicas archivadas…'):
+            extra,msg=explore_archived(d,a,b)
+            st.session_state.rows.extend(extra)
+            st.session_state.errors.append(msg)
 for msg in st.session_state.get('errors',[]): st.write(msg)
 if 'rows' in st.session_state:
     rows=list(dict.fromkeys(st.session_state.rows))

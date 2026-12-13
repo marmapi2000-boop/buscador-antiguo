@@ -1,14 +1,22 @@
 import streamlit as st
+from archive_engine import wayback
 import requests, json, re, concurrent.futures, time
 from urllib.parse import urlparse
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 6.2')
+st.title('🔎 Buscador Antiguo 7.2 beta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(2016,2024))
 BATCH=500
+experimental=st.checkbox('Motor mejorado por años (experimental)',value=True)
 
 def query(source,domain,a,b):
+    if source=='Wayback Machine' and experimental:
+        out=[]; errors=[]
+        for kind,item in wayback(domain,a,b):
+            if kind=='image': out.append(item)
+            else: errors.append(item)
+        return out, ' · '.join(errors) if errors else 'Consulta por años finalizada'
     way=source=='Wayback Machine'
     endpoint='https://web.archive.org/cdx/search/cdx' if way else 'https://arquivo.pt/wayback/cdx'
     out=[]; seen=set(); offset=0; resume=None

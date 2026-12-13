@@ -75,7 +75,19 @@ if mode=='Por palabras en Internet':
                         results.extend(items)
                         messages.append(f'{name}: {len(items)} resultados')
                     except Exception as e: messages.append(f'{name}: consulta fallida ({type(e).__name__})')
-            unique=list({i.get('url') or i.get('thumbnail'):i for i in results}.values())
+            import unicodedata
+            def clean(value):
+                value=unicodedata.normalize('NFKC',unquote(str(value or ''))).casefold()
+                return ' '.join(re.sub(r'[^\w]+|_',' ',value).split())
+            phrases=re.findall(r'["“]([^"”]+)["”]',q)
+            rest=re.sub(r'["“][^"”]+["”]',' ',q)
+            terms=[clean(x) for x in phrases]+clean(rest).split()
+            terms=[x for x in terms if x]
+            def matches(item):
+                fields=[clean(item.get(k)) for k in ('title','url','foreign_landing_url','description')]
+                return all(any(re.search(r'(?<!\w)'+re.escape(term)+r'(?!\w)',field) for field in fields) for term in terms)
+            unique=list({i.get('url') or i.get('thumbnail'):i for i in results if matches(i)}.values())
+            messages.append(f'Coincidencias verificadas en texto y direcciones: {len(unique)}')
             return {'results':unique,'page_count':page+int(more),'messages':messages}
         try:
             with st.spinner('Buscando fotografías…'):
@@ -83,7 +95,7 @@ if mode=='Por palabras en Internet':
             images=data.get('results',[])
             st.caption(f'{q} · Página {page}')
             for msg in data.get('messages',[]): st.write(msg)
-            if not images: st.info('No se encontraron imágenes en esta página.')
+            if not images: st.info('No hay coincidencias exactas en esta página. Si Siguiente está disponible, puedes revisar más resultados.')
             def global_move(n):
                 st.session_state.global_page=max(1,st.session_state.global_page+n)
             left,right=st.columns(2)

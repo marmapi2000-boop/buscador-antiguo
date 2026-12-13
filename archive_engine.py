@@ -39,6 +39,9 @@ def wayback(domain,start,end,include_pages=False):
                 u=row.get("original",""); t=row.get("timestamp","")
                 if urlsplit(u).scheme not in ("http","https") or not t.isdigit(): continue
                 mime=row.get("mimetype","")
+                if row.get("statuscode") in ("401","403"):
+                    yield "restricted",(t,u,row["statuscode"])
+                    continue
                 if row.get("statuscode")=="200" and (mime.startswith("image/") or re.search(r"\.(?:jpg|jpeg|png|gif|webp|bmp|tiff?|avif|ico|heic)(?:[?#]|$)",u,re.I) or mime=="application/octet-stream"):
                     yield "image",("Wayback",t,u,"https://web.archive.org/web/"+t+"id_/"+u)
                 elif include_pages and row.get("statuscode")=="200" and (mime.startswith("text/") or mime in ("application/javascript","application/json","application/xml")):

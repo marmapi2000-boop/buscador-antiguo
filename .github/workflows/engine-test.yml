@@ -1,0 +1,41 @@
+name: Engine test
+on:
+  push:
+    branches: [pruebas-recuperacion-7-2]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pillow
+      - run: |
+          python - <<'PY'
+          import json, io
+          from archive_engine import parse_cdx, wayback, session
+          from PIL import Image
+          rows,cursor=parse_cdx(json.dumps([['original','timestamp'],['https://example.org/a.jpg','20200101000000'],[],['next']]))
+          assert len(rows)==1 and cursor=='next'
+          count=0; verified=0
+          s=session()
+          for kind,item in wayback('skinography.net',2022,2023):
+              if kind=='error':
+                  print(item,flush=True)
+                  continue
+              count+=1
+              if verified<3:
+                  try:
+                      r=s.get(item[3],timeout=25)
+                      r.raise_for_status()
+                      Image.open(io.BytesIO(r.content)).verify()
+                      verified+=1
+                      print('Verified archived image',verified,len(r.content),flush=True)
+                  except Exception as e: print('Image failed',str(e),flush=True)
+          print('Indexed images',count,'verified',verified,flush=True)
+          assert verified>0, 'No actual image verified'
+          PY

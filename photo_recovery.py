@@ -1,4 +1,4 @@
-import io, hashlib
+import io, hashlib, base64, re
 import requests
 from PIL import Image, ImageOps
 
@@ -9,11 +9,14 @@ def recover(row):
         try:
             with requests.get(url,timeout=(8,15),stream=True) as r:
                 r.raise_for_status()
-                if not r.headers.get('Content-Type','').lower().startswith(('image/','application/octet-stream')): continue
                 data=bytearray()
                 for chunk in r.iter_content(65536):
                     data.extend(chunk)
                     if len(data)>25000000: raise ValueError('Image exceeds memory safety threshold')
+            match=re.fullmatch(rb'\s*(?:data:image/[\w.+-]+;base64,)?([A-Za-z0-9+/=\r\n]+)\s*',data)
+            if match:
+                try: data=base64.b64decode(re.sub(rb'\s+',b'',match.group(1)),validate=True)
+                except ValueError: pass
             with Image.open(io.BytesIO(data)) as im:
                 im=ImageOps.exif_transpose(im).convert('RGB')
                 area=im.width*im.height

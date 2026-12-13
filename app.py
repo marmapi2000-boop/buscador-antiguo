@@ -16,28 +16,56 @@ if mode=='Por palabras en Internet':
         page=st.session_state.global_page
         @st.cache_data(ttl=600,show_spinner=False)
         def global_search(q,page,size):
-            r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=30)
-            r.raise_for_status()
-            return r.json()
+            def openverse():
+                r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                return d.get('results',[]),page<d.get('page_count',page)
+            def commons():
+                r=requests.get('https://commons.wikimedia.org/w/api.php',params={'action':'query','generator':'search','gsrsearch':q,'gsrnamespace':6,'gsrlimit':size,'gsroffset':(page-1)*size,'prop':'imageinfo','iiprop':'url|mime','iiurlwidth':600,'format':'json'},headers={'User-Agent':'BuscadorAntiguo/6.2 (public image search)'},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                if 'error' in d: raise ValueError(d['error'].get('info','API error'))
+                items=[]
+                for p in d.get('query',{}).get('pages',{}).values():
+                    info=p.get('imageinfo',[{}])[0]
+                    if not info.get('mime','').startswith('image/'): continue
+                    items.append({'title':p.get('title'),'thumbnail':info.get('thumburl'),'url':info.get('url'),'foreign_landing_url':info.get('descriptionurl')})
+                return items,'continue' in d
+            results=[]; messages=[]; more=False
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futures={pool.submit(fn):name for name,fn in [('Openverse',openverse),('Wikimedia Commons',commons)]}
+                for f in concurrent.futures.as_completed(futures):
+                    name=futures[f]
+                    try:
+                        items,has_more=f.result()
+                        more=more or has_more
+                        for item in items: item['source']=name
+                        results.extend(items)
+                        messages.append(f'{name}: {len(items)} resultados')
+                    except Exception as e: messages.append(f'{name}: consulta fallida ({e})')
+            unique=list({i.get('url') or i.get('thumbnail'):i for i in results}.values())
+            return {'results':unique,'page_count':page+int(more),'messages':messages}
         try:
             with st.spinner('Buscando fotografías…'):
                 data=global_search(q,page,size)
             images=data.get('results',[])
-            st.caption(f'Openverse · {q} · Página {page}')
+            st.caption(f'{q} · Página {page}')
+            for msg in data.get('messages',[]): st.write(msg)
             if not images: st.info('No se encontraron imágenes en esta página.')
             def global_move(n):
                 st.session_state.global_page=max(1,st.session_state.global_page+n)
             left,right=st.columns(2)
             left.button('Anterior',on_click=global_move,args=(-1,),disabled=page<=1)
-            right.button('Siguiente',on_click=global_move,args=(1,),disabled=not images or page>=data.get('page_count',page))
+            right.button('Siguiente',on_click=global_move,args=(1,),disabled=page>=data.get('page_count',page))
             for i,img in enumerate(images):
                 if i%2==0: cols=st.columns(2)
                 with cols[i%2]:
                     url=img.get('thumbnail') or img.get('url')
                     if url: st.image(url)
-                    st.caption(img.get('title') or 'Fotografía')
+                    st.caption((img.get('title') or 'Fotografía')+' · '+img.get('source',''))
                     if img.get('foreign_landing_url'): st.link_button('Página original',img['foreign_landing_url'])
-            st.caption('Resultados del índice público de Openverse, sujetos a su cobertura y políticas.')
+            st.caption('Resultados de Openverse y Wikimedia Commons, sujetos a su cobertura y políticas.')
         except Exception as e:
             st.error(f'No se pudo consultar Openverse: {e}')
     st.stop()

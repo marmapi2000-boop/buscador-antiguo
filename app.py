@@ -1,11 +1,12 @@
 import streamlit as st
 from archive_engine import wayback
+from common_archive import search as cc_search
 from photo_recovery import recover
 from gallery_scan import explore
 import requests, json, re, concurrent.futures, time, queue
 from urllib.parse import urlparse
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 7.9 beta')
+st.title('🔎 Buscador Antiguo 8.0 beta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(1996,2026))
@@ -67,10 +68,13 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     events=queue.Queue()
     tasks=[('Wayback Machine',y,y) for y in range(b,a-1,-1)] if experimental else [('Wayback Machine',a,b)]
     if experimental: tasks.append(('Wayback índice de imágenes',a,b))
-    tasks.append(('Arquivo.pt',a,b))
+    tasks.insert(0,('Common Crawl',a,b))
+    tasks.insert(0,('Arquivo.pt',a,b))
     def worker(source,lo,hi):
         try:
-            if source=='Wayback Machine' and experimental:
+            if source=='Common Crawl':
+                for kind,item in cc_search(d,lo,hi): events.put((kind,item))
+            elif source=='Wayback Machine' and experimental:
                 for kind,item in wayback(d,lo,hi,include_pages=True):
                     events.put((kind,item))
             else:
@@ -88,7 +92,7 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     st.session_state.photos=photos
     st.session_state.failed=failed
     st.session_state.records=0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, concurrent.futures.ThreadPoolExecutor(max_workers=2) as downloads, concurrent.futures.ThreadPoolExecutor(max_workers=1) as galleries:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool, concurrent.futures.ThreadPoolExecutor(max_workers=2) as downloads, concurrent.futures.ThreadPoolExecutor(max_workers=1) as galleries:
         def scan(t,u):
             try:
                 for row in explore(d,t,u): events.put(('image',row))
@@ -106,8 +110,8 @@ if st.button('Buscar fotografías archivadas',type='primary'):
                 scanned.add(item); gallery_pending+=1; galleries.submit(scan,*item)
             elif kind=='restricted': st.session_state.restricted.add(item)
             elif kind=='gallery_done': gallery_pending-=1
-            elif kind=='image' and (item[1],item[2]) not in seen:
-                seen.add((item[1],item[2])); pending+=1
+            elif kind=='image' and (item[0].split()[0],item[1],item[2]) not in seen:
+                seen.add((item[0].split()[0],item[1],item[2])); pending+=1
                 downloads.submit(download,item)
             elif kind=='photo':
                 pending-=1

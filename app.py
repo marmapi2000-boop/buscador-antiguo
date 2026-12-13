@@ -5,10 +5,10 @@ from gallery_scan import explore
 import requests, json, re, concurrent.futures, time, queue
 from urllib.parse import urlparse
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 7.8 beta')
+st.title('🔎 Buscador Antiguo 7.9 beta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
-a,b=st.slider('Años',1996,2026,(2016,2024))
+a,b=st.slider('Años',1996,2026,(1996,2026))
 size=st.selectbox('Fotos por página',[20,40,80,160],index=0)
 BATCH=500
 experimental=st.checkbox('Motor mejorado por años (experimental)',value=True)
@@ -88,7 +88,7 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     st.session_state.photos=photos
     st.session_state.failed=failed
     st.session_state.records=0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool, concurrent.futures.ThreadPoolExecutor(max_workers=4) as downloads, concurrent.futures.ThreadPoolExecutor(max_workers=2) as galleries:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, concurrent.futures.ThreadPoolExecutor(max_workers=2) as downloads, concurrent.futures.ThreadPoolExecutor(max_workers=1) as galleries:
         def scan(t,u):
             try:
                 for row in explore(d,t,u): events.put(('image',row))
@@ -132,7 +132,10 @@ if st.button('Buscar fotografías archivadas',type='primary'):
                 done+=1; progress.progress(done/len(tasks))
             st.session_state.records=len(seen)
             status.info(f'Registros: {len(seen)} · Fotos únicas: {len(photos)} · Pendientes: {pending} · No recuperadas: {len(failed)}')
-    status.success(f'Búsqueda terminada: {len(photos)} fotos únicas recuperadas.')
+    if st.session_state.errors and not photos:
+        status.warning('No se recuperaron imágenes. Revisa los avisos de conexión y cobertura; no se puede confirmar que no existan fotos.')
+    else:
+        status.success(f'Búsqueda terminada: {len(photos)} imágenes únicas recuperadas.')
     preview.empty()
 for msg in st.session_state.get('errors',[]): st.write(msg)
 if st.session_state.get('restricted'):

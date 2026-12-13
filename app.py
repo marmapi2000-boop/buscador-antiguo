@@ -5,7 +5,7 @@ from gallery_scan import explore
 import requests, json, re, concurrent.futures, time, queue
 from urllib.parse import urlparse
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 7.6 beta')
+st.title('🔎 Buscador Antiguo 7.7 beta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(2016,2024))
@@ -63,7 +63,7 @@ def query(source,domain,a,b):
 if st.button('Buscar fotografías archivadas',type='primary'):
     d=domain.strip().lower()
     if not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}',d): st.error('Introduce un dominio válido.');st.stop()
-    st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
+    st.session_state.restricted=set();st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
     events=queue.Queue()
     tasks=[('Wayback Machine',y,y) for y in range(b,a-1,-1)] if experimental else [('Wayback Machine',a,b)]
     tasks.append(('Arquivo.pt',a,b))
@@ -103,6 +103,7 @@ if st.button('Buscar fotografías archivadas',type='primary'):
                 continue
             if kind=='page' and item not in scanned:
                 scanned.add(item); gallery_pending+=1; galleries.submit(scan,*item)
+            elif kind=='restricted': st.session_state.restricted.add(item)
             elif kind=='gallery_done': gallery_pending-=1
             elif kind=='image' and item not in seen:
                 seen.add(item); pending+=1
@@ -133,6 +134,10 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     status.success(f'Búsqueda terminada: {len(photos)} fotos únicas recuperadas.')
     preview.empty()
 for msg in st.session_state.get('errors',[]): st.write(msg)
+if st.session_state.get('restricted'):
+    with st.expander('Capturas con acceso restringido (401/403)'):
+        st.caption('No se han solicitado estas capturas. Un código de acceso restringido no demuestra que existan fotografías privadas.')
+        st.write(f'{len(st.session_state.restricted)} capturas restringidas en el índice')
 if 'photos' in st.session_state:
     photos=st.session_state.photos
     st.subheader(f'{len(photos)} fotografías únicas verificadas')

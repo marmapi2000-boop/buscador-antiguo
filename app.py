@@ -14,8 +14,14 @@ if mode=='Por palabras en Internet':
     if st.session_state.get('global_query'):
         q=st.session_state.global_query
         page=st.session_state.global_page
+        import os
+        def get_key(name):
+            try: return os.environ.get(name) or st.secrets.get(name,'')
+            except Exception: return os.environ.get(name,'')
+        serp_key=get_key('SERPAPI_KEY')
+        brave_key=get_key('BRAVE_SEARCH_API_KEY')
         @st.cache_data(ttl=600,show_spinner=False)
-        def global_search(q,page,size):
+        def global_search(q,page,size,_serp_key,_brave_key):
             def openverse():
                 r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=25)
                 r.raise_for_status()
@@ -32,9 +38,34 @@ if mode=='Por palabras en Internet':
                     if not info.get('mime','').startswith('image/'): continue
                     items.append({'title':p.get('title'),'thumbnail':info.get('thumburl'),'url':info.get('url'),'foreign_landing_url':info.get('descriptionurl')})
                 return items,'continue' in d
+            def serp(engine):
+                params={'engine':engine,'q':q,'api_key':_serp_key}
+                if engine=='google_images': params.update({'ijn':page-1,'safe':'active'})
+                elif page>1: return [],False
+                r=requests.get('https://serpapi.com/search.json',params=params,timeout=35)
+                r.raise_for_status()
+                d=r.json()
+                if d.get('error'): raise ValueError('Error del proveedor')
+                items=[]
+                for x in d.get('images_results',[]):
+                    url=x.get('original') or x.get('image') or x.get('thumbnail')
+                    if url: items.append({'url':url,'thumbnail':x.get('thumbnail'),'title':x.get('title'),'foreign_landing_url':x.get('link') or x.get('source_url')})
+                return items,engine=='google_images' and bool(d.get('serpapi_pagination',{}).get('next'))
+            def brave():
+                if page>1: return [],False
+                r=requests.get('https://api.search.brave.com/res/v1/images/search',params={'q':q,'country':'ALL','count':200,'spellcheck':'false'},headers={'X-Subscription-Token':_brave_key},timeout=30)
+                r.raise_for_status()
+                return [{'title':x.get('title'),'url':(x.get('properties') or {}).get('url'),'thumbnail':(x.get('thumbnail') or {}).get('src'),'foreign_landing_url':x.get('url')} for x in r.json().get('results',[])],False
+            providers=[('Openverse',openverse),('Wikimedia Commons',commons)]
+            if _serp_key:
+                for name,engine in [('Google Imágenes','google_images'),('Bing Imágenes','bing_images'),('DuckDuckGo Imágenes','duckduckgo_images')]:
+                    providers.append((name,lambda engine=engine:serp(engine)))
+            if _brave_key: providers.append(('Brave Imágenes',brave))
             results=[]; messages=[]; more=False
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                futures={pool.submit(fn):name for name,fn in [('Openverse',openverse),('Wikimedia Commons',commons)]}
+            if not _serp_key: messages.append('Google, Bing y DuckDuckGo: pendientes de clave SERPAPI_KEY')
+            if not _brave_key: messages.append('Brave: pendiente de clave BRAVE_SEARCH_API_KEY')
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                futures={pool.submit(fn):name for name,fn in providers}
                 for f in concurrent.futures.as_completed(futures):
                     name=futures[f]
                     try:
@@ -43,12 +74,12 @@ if mode=='Por palabras en Internet':
                         for item in items: item['source']=name
                         results.extend(items)
                         messages.append(f'{name}: {len(items)} resultados')
-                    except Exception as e: messages.append(f'{name}: consulta fallida ({e})')
+                    except Exception as e: messages.append(f'{name}: consulta fallida ({type(e).__name__})')
             unique=list({i.get('url') or i.get('thumbnail'):i for i in results}.values())
             return {'results':unique,'page_count':page+int(more),'messages':messages}
         try:
             with st.spinner('Buscando fotografías…'):
-                data=global_search(q,page,size)
+                data=global_search(q,page,size,serp_key,brave_key)
             images=data.get('results',[])
             st.caption(f'{q} · Página {page}')
             for msg in data.get('messages',[]): st.write(msg)
@@ -65,7 +96,7 @@ if mode=='Por palabras en Internet':
                     if url: st.image(url)
                     st.caption((img.get('title') or 'Fotografía')+' · '+img.get('source',''))
                     if img.get('foreign_landing_url'): st.link_button('Página original',img['foreign_landing_url'])
-            st.caption('Resultados de Openverse y Wikimedia Commons, sujetos a su cobertura y políticas.')
+            st.caption('Resultados de proveedores disponibles, sujetos a su cobertura y políticas.')
         except Exception as e:
             st.error(f'No se pudo consultar Openverse: {e}')
     st.stop()

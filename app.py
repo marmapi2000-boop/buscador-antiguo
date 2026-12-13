@@ -1,9 +1,10 @@
 import streamlit as st
 from archive_engine import wayback
+from photo_recovery import recover
 import requests, json, re, concurrent.futures, time, queue
 from urllib.parse import urlparse
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 7.3 beta')
+st.title('🔎 Buscador Antiguo 7.4 beta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(2016,2024))
@@ -80,46 +81,66 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     status=st.empty()
     progress=st.progress(0)
     preview=st.container()
-    seen=set(); done=0; shown=0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    seen=set(); done=0; pending=0; failed=[]; photos=[]; fingerprints={}
+    st.session_state.photos=photos
+    st.session_state.failed=failed
+    st.session_state.records=0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool, concurrent.futures.ThreadPoolExecutor(max_workers=4) as downloads:
+        def download(row):
+            try: events.put(('photo',(row,recover(row))))
+            except Exception: events.put(('photo',(row,None)))
         for task in tasks: pool.submit(worker,*task)
-        while done<len(tasks):
+        while done<len(tasks) or pending:
             try: kind,item=events.get(timeout=1)
             except queue.Empty:
-                status.info(f'Buscando… {len(seen)} registros encontrados · {done}/{len(tasks)} consultas terminadas')
+                status.info(f'Registros: {len(seen)} · Fotos únicas: {len(photos)} · Pendientes: {pending}')
                 continue
             if kind=='image' and item not in seen:
-                seen.add(item); st.session_state.rows.append(item)
-                if shown<20:
-                    with preview:
-                        if shown==0: st.subheader('Primeras capturas encontradas')
-                        if shown%2==0: cols=st.columns(2)
-                        with cols[shown%2]:
-                            st.image(item[3]); st.caption(f'{item[0]} · {item[1][:8]}')
-                    shown+=1
+                seen.add(item); pending+=1
+                downloads.submit(download,item)
+            elif kind=='photo':
+                pending-=1
+                row,result=item
+                if result is None: failed.append(row)
+                else:
+                    _,data,exact,h,area=result
+                    idx=fingerprints.get(exact)
+                    if idx is None:
+                        # Conservative perceptual comparison, only for the same original URL.
+                        idx=next((i for i,p in enumerate(photos) if p[0][2]==row[2] and (p[3]^h).bit_count()<=2),None)
+                    if idx is None:
+                        fingerprints[exact]=len(photos);photos.append(result)
+                        if len(photos)<=20:
+                            with preview:
+                                st.image(data,caption=f'{row[0]} · {row[1][:8]}')
+                    else:
+                        fingerprints[exact]=idx
+                        if area>photos[idx][4]: photos[idx]=result
             elif kind in ('error','note'): st.session_state.errors.append(item)
             elif kind=='done':
                 done+=1; progress.progress(done/len(tasks))
-            status.info(f'Buscando… {len(seen)} registros encontrados · {done}/{len(tasks)} consultas terminadas')
-    status.success(f'Búsqueda terminada: {len(seen)} registros. Consulta todas las páginas debajo.')
+            st.session_state.records=len(seen)
+            status.info(f'Registros: {len(seen)} · Fotos únicas: {len(photos)} · Pendientes: {pending} · No recuperadas: {len(failed)}')
+    status.success(f'Búsqueda terminada: {len(photos)} fotos únicas recuperadas.')
+    preview.empty()
 for msg in st.session_state.get('errors',[]): st.write(msg)
-if 'rows' in st.session_state:
-    rows=list(dict.fromkeys(st.session_state.rows))
-    if st.checkbox('Agrupar capturas de la misma URL',value=False): rows=list({r[2]:r for r in rows}.values())
-    st.subheader(f'{len(rows)} registros (no imágenes verificadas)')
-    if not rows: st.info('No se han obtenido registros. Revisa los diagnósticos.');st.stop()
-    size=st.selectbox('Registros por página',[20,40,80,160],index=1)
-    pages=(len(rows)+size-1)//size
-    if st.session_state.get('page',1)>pages: st.session_state.page=pages
+if 'photos' in st.session_state:
+    photos=st.session_state.photos
+    st.subheader(f'{len(photos)} fotografías únicas verificadas')
+    st.caption(f"Registros: {st.session_state.records} · No recuperados: {len(st.session_state.failed)}")
+    if not photos: st.info('No se han recuperado fotografías en esta búsqueda.');st.stop()
+    size=st.selectbox('Fotos por página',[20,40,80],index=0)
+    pages=(len(photos)+size-1)//size
+    st.session_state.page=min(st.session_state.get('page',1),pages)
     def move(n): st.session_state.page=max(1,min(pages,st.session_state.page+n))
     c1,c2,c3=st.columns(3)
     c1.button('Anterior',on_click=move,args=(-1,),disabled=st.session_state.page<=1)
     c2.number_input('Página',min_value=1,max_value=pages,key='page',step=1)
     c3.button('Siguiente',on_click=move,args=(1,),disabled=st.session_state.page>=pages)
     start=(st.session_state.page-1)*size
-    st.caption(f'Registros {start+1}–{min(start+size,len(rows))} de {len(rows)} · Página {st.session_state.page}/{pages}')
-    for i,r in enumerate(rows[start:start+size]):
+    for i,p in enumerate(photos[start:start+size]):
         if i%2==0: cols=st.columns(2)
         with cols[i%2]:
-            st.image(r[3]);st.caption(f'{start+i+1} · {r[0]} · {r[1][:8]}');st.link_button('Abrir captura',r[3])
+            st.image(p[1]);st.caption(f'{start+i+1} · {p[0][0]} · {p[0][1][:8]}')
+            st.link_button('Abrir captura',p[0][3])
     st.button('Página siguiente ↓',on_click=move,args=(1,),disabled=st.session_state.page>=pages)

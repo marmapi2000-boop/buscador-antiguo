@@ -1,12 +1,17 @@
 import streamlit as st
 import requests, json, re, concurrent.futures, time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 6.2')
+st.title('🔎 Buscador Antiguo 6.2 + frase exacta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(2016,2024))
 BATCH=500
+phrase=st.text_input('Frase exacta (opcional)',placeholder='"sesión de estudio"')
+st.caption('Busca en nombres y rutas de imágenes archivadas; no reconoce texto dentro de la foto ni descripciones de páginas.')
+
+def normalized(value):
+    return ' '.join(re.sub(r'[_-]+',' ',unquote(value)).casefold().split())
 
 def query(source,domain,a,b):
     way=source=='Wayback Machine'
@@ -61,9 +66,13 @@ if st.button('Buscar fotografías archivadas',type='primary'):
 for msg in st.session_state.get('errors',[]): st.write(msg)
 if 'rows' in st.session_state:
     rows=list(dict.fromkeys(st.session_state.rows))
+    term=normalized(phrase.strip().strip('\"“”').strip())
+    if term:
+        pattern=r'(?<!\w)'+re.escape(term)+r'(?!\w)'
+        rows=[r for r in rows if re.search(pattern,normalized(urlparse(r[2]).path+' '+urlparse(r[2]).query))]
     if st.checkbox('Agrupar capturas de la misma URL',value=False): rows=list({r[2]:r for r in rows}.values())
     st.subheader(f'{len(rows)} registros (no imágenes verificadas)')
-    if not rows: st.info('No se han obtenido registros. Revisa los diagnósticos.');st.stop()
+    if not rows: st.info('No hay registros coincidentes. Revisa la frase o los diagnósticos.');st.stop()
     size=st.selectbox('Registros por página',[20,40,80,160],index=1)
     pages=(len(rows)+size-1)//size
     if st.session_state.get('page',1)>pages: st.session_state.page=pages

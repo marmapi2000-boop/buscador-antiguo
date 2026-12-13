@@ -4,6 +4,32 @@ from urllib.parse import urlparse, unquote
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
 st.title('🔎 Buscador Antiguo 6.2 + frase exacta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
+mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet'],horizontal=True)
+if mode=='Por palabras en Internet':
+    from urllib.parse import urlencode
+    words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
+    if words.strip():
+        st.caption('Buscadores externos de imágenes públicas. Cada proveedor aplica sus propias reglas y cobertura.')
+        for name,base,param in [('Google Imágenes','https://www.google.com/search','q'),('Bing Imágenes','https://www.bing.com/images/search','q'),('DuckDuckGo Imágenes','https://duckduckgo.com/','q'),('Arquivo.pt (páginas históricas)','https://arquivo.pt/textsearch','q')]:
+            if name.startswith('Arquivo'):
+                continue
+            params={param:words.strip()}
+            if name.startswith('Google'): params['tbm']='isch'
+            if name.startswith('Duck'): params.update({'ia':'images','iax':'images'})
+            st.link_button(name,base+'?'+urlencode(params))
+        if st.button('Buscar imágenes de Openverse'):
+            try:
+                resp=requests.get('https://api.openverse.org/v1/images/',params={'q':words.strip(),'page_size':20},timeout=20)
+                resp.raise_for_status()
+                st.session_state.global_images=resp.json().get('results',[])
+                st.session_state.global_words=words
+            except Exception as e: st.error(f'Openverse: {e}')
+        if st.session_state.get('global_words')==words:
+            for img in st.session_state.get('global_images',[]):
+                st.image(img.get('thumbnail') or img['url'])
+                st.caption(img.get('title',''))
+                if img.get('foreign_landing_url'): st.link_button('Página original',img['foreign_landing_url'])
+    st.stop()
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(2016,2024))
 BATCH=500

@@ -20,7 +20,7 @@ def parse_cdx(body):
         elif len(row)==len(header): rows.append(dict(zip(header,row)))
     return rows,cursor
 
-def wayback(domain,start,end):
+def wayback(domain,start,end,include_pages=False):
     s=session()
     for year in range(start,end+1):
         cursor=None; seen=set()
@@ -41,6 +41,8 @@ def wayback(domain,start,end):
                 mime=row.get("mimetype","")
                 if row.get("statuscode")=="200" and mime.startswith("image/"):
                     yield "image",("Wayback",t,u,"https://web.archive.org/web/"+t+"id_/"+u)
+                elif include_pages and row.get("statuscode")=="200" and mime.startswith("text/html"):
+                    yield "page",(t,u)
             if not nxt: break
             if nxt in seen:
                 yield "error",f"Wayback {year}: cursor repetido"

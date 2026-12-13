@@ -5,7 +5,7 @@ from gallery_scan import explore
 import requests, json, re, concurrent.futures, time, queue
 from urllib.parse import urlparse
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 7.7 beta')
+st.title('🔎 Buscador Antiguo 7.8 beta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(2016,2024))
@@ -18,9 +18,9 @@ def query(source,domain,a,b):
         out=[]; errors=[]
         for kind,item in wayback(domain,a,b):
             if kind=='image': out.append(item)
-            else: errors.append(item)
+            elif kind=='error': errors.append(item)
         return out, ' · '.join(errors) if errors else 'Consulta por años finalizada'
-    way=source=='Wayback Machine'
+    way=source.startswith('Wayback')
     endpoint='https://web.archive.org/cdx/search/cdx' if way else 'https://arquivo.pt/wayback/cdx'
     out=[]; seen=set(); offset=0; resume=None
     try:
@@ -66,6 +66,7 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     st.session_state.restricted=set();st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
     events=queue.Queue()
     tasks=[('Wayback Machine',y,y) for y in range(b,a-1,-1)] if experimental else [('Wayback Machine',a,b)]
+    if experimental: tasks.append(('Wayback índice de imágenes',a,b))
     tasks.append(('Arquivo.pt',a,b))
     def worker(source,lo,hi):
         try:
@@ -105,8 +106,8 @@ if st.button('Buscar fotografías archivadas',type='primary'):
                 scanned.add(item); gallery_pending+=1; galleries.submit(scan,*item)
             elif kind=='restricted': st.session_state.restricted.add(item)
             elif kind=='gallery_done': gallery_pending-=1
-            elif kind=='image' and item not in seen:
-                seen.add(item); pending+=1
+            elif kind=='image' and (item[1],item[2]) not in seen:
+                seen.add((item[1],item[2])); pending+=1
                 downloads.submit(download,item)
             elif kind=='photo':
                 pending-=1
@@ -140,8 +141,12 @@ if st.session_state.get('restricted'):
         st.write(f'{len(st.session_state.restricted)} capturas restringidas en el índice')
 if 'photos' in st.session_state:
     photos=st.session_state.photos
-    st.subheader(f'{len(photos)} fotografías únicas verificadas')
+    st.subheader(f'{len(photos)} imágenes únicas recuperadas')
     st.caption(f"Registros: {st.session_state.records} · No recuperados: {len(st.session_state.failed)}")
+    if st.session_state.failed:
+        with st.expander('Registros no recuperados'):
+            st.caption('Son candidatos, no fotografías confirmadas. Pueden ser archivos inexistentes, formatos incompatibles o errores del archivo histórico.')
+            st.download_button('Descargar listado de diagnóstico', '\n'.join(f'{r[1]} {r[2]}' for r in st.session_state.failed), file_name='no_recuperados.txt')
     if not photos: st.info('No se han recuperado fotografías en esta búsqueda.');st.stop()
     pages=(len(photos)+size-1)//size
     st.session_state.page=min(st.session_state.get('page',1),pages)

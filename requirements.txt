@@ -1,2 +1,4 @@
 streamlit>=1.40
 requests>=2.32
+warcio>=1.7.4
+Pillow>=10

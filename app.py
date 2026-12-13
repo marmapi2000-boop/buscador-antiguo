@@ -112,7 +112,8 @@ if mode=='Por palabras en Internet':
         except Exception as e:
             st.error(f'No se pudo consultar Openverse: {e}')
     st.stop()
-domain=st.text_input('Dominio','skinography.net')
+domain=st.text_input('Dominio o dirección de página','skinography.net')
+st.caption('Admite dominios y direcciones completas. Para una página concreta busca imágenes archivadas bajo su ruta; no incluye automáticamente imágenes alojadas en otras rutas.')
 a,b=st.slider('Años',1996,2026,(2016,2024))
 BATCH=500
 phrase=st.text_input('Frase exacta (opcional)',placeholder='"sesión de estudio"')
@@ -127,7 +128,7 @@ def query(source,domain,a,b):
     out=[]; seen=set(); offset=0; resume=None
     try:
         while True:
-            params={'url':domain,'matchType':'domain','from':a,'to':b,'output':'json','limit':BATCH,'filter':['statuscode:200','mimetype:image/.*'] if way else ['=status:200','~mime:image/.*']}
+            params={'url':domain,'matchType':'prefix' if '/' in domain else 'domain','from':a,'to':b,'output':'json','limit':BATCH,'filter':['statuscode:200','mimetype:image/.*'] if way else ['=status:200','~mime:image/.*']}
             if way:
                 params['showResumeKey']='true'
                 if resume: params['resumeKey']=resume
@@ -163,8 +164,17 @@ def query(source,domain,a,b):
     except Exception as e: return out,f'Consulta incompleta: {type(e).__name__}: {e}'
 
 if st.button('Buscar fotografías archivadas',type='primary'):
-    d=domain.strip().lower()
-    if not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}',d): st.error('Introduce un dominio válido.');st.stop()
+    raw=domain.strip()
+    try:
+        parsed=urlparse(raw if '://' in raw else 'https://'+raw)
+        host=parsed.hostname or ''
+        if parsed.scheme not in ('http','https') or parsed.username or parsed.password or parsed.port or not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}',host): raise ValueError()
+        path=parsed.path.rstrip('/')
+        d=host+path+('?' + parsed.query if parsed.query else '')
+        if parsed.query and not path: d=host+'/?'+parsed.query
+    except ValueError:
+        st.error('Introduce un dominio o una dirección web válida.');st.stop()
+    if '/' in d: st.info('Búsqueda por ruta de URL archivada; las imágenes guardadas fuera de esta ruta pueden no aparecer.')
     st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
     with st.spinner('Recorriendo los índices por lotes… puede tardar varios minutos'):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

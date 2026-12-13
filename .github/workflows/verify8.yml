@@ -1,0 +1,31 @@
+name: Verify 8
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -r requirements.txt
+      - run: python -m py_compile app.py archive_engine.py common_archive.py photo_recovery.py gallery_scan.py
+      - run: |
+          python -u - <<'PY'
+          import requests
+          from photo_recovery import recover
+          d='luciafernandezhernandez.com'
+          for endpoint,params in [('https://web.archive.org/cdx/search/cdx',dict(url=d,matchType='domain',output='json',limit=100,**{'from':2013,'to':2017})),('https://index.commoncrawl.org/CC-MAIN-2017-26-index',dict(url=d,matchType='domain',output='json',showNumPages='true'))]:
+              try:
+                  r=requests.get(endpoint,params=params,timeout=25)
+                  print(endpoint,r.status_code,len(r.content))
+                  if 'archive.org' in endpoint and r.ok:
+                      rows=r.json()
+                      count=0
+                      for x in rows[1:]:
+                          z=dict(zip(rows[0],x))
+                          if z.get('mimetype','').startswith('image/') and z.get('statuscode')=='200':
+                              t,u=z['timestamp'],z['original']
+                              result=recover(('Wayback',t,u,'https://web.archive.org/web/'+t+'id_/'+u))
+                              count+=bool(result)
+                      print('Decoded images in sample:',count)
+              except Exception as e: print(type(e).__name__,str(e))
+          PY

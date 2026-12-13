@@ -1,13 +1,15 @@
 import streamlit as st
 from archive_engine import wayback
 from photo_recovery import recover
+from gallery_scan import explore
 import requests, json, re, concurrent.futures, time, queue
 from urllib.parse import urlparse
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 7.4 beta')
+st.title('🔎 Buscador Antiguo 7.5 beta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 domain=st.text_input('Dominio','skinography.net')
 a,b=st.slider('Años',1996,2026,(2016,2024))
+size=st.selectbox('Fotos por página',[20,40,80,160],index=0)
 BATCH=500
 experimental=st.checkbox('Motor mejorado por años (experimental)',value=True)
 
@@ -68,7 +70,7 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     def worker(source,lo,hi):
         try:
             if source=='Wayback Machine' and experimental:
-                for kind,item in wayback(d,lo,hi):
+                for kind,item in wayback(d,lo,hi,include_pages=True):
                     events.put((kind,item))
             else:
                 found,msg=query(source,d,lo,hi)
@@ -81,21 +83,28 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     status=st.empty()
     progress=st.progress(0)
     preview=st.container()
-    seen=set(); done=0; pending=0; failed=[]; photos=[]; fingerprints={}
+    seen=set(); scanned=set(); gallery_pending=0; done=0; pending=0; failed=[]; photos=[]; fingerprints={}
     st.session_state.photos=photos
     st.session_state.failed=failed
     st.session_state.records=0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool, concurrent.futures.ThreadPoolExecutor(max_workers=4) as downloads:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool, concurrent.futures.ThreadPoolExecutor(max_workers=4) as downloads, concurrent.futures.ThreadPoolExecutor(max_workers=2) as galleries:
+        def scan(t,u):
+            try:
+                for row in explore(d,t,u): events.put(('image',row))
+            finally: events.put(('gallery_done',None))
         def download(row):
             try: events.put(('photo',(row,recover(row))))
             except Exception: events.put(('photo',(row,None)))
         for task in tasks: pool.submit(worker,*task)
-        while done<len(tasks) or pending:
+        while done<len(tasks) or pending or gallery_pending:
             try: kind,item=events.get(timeout=1)
             except queue.Empty:
-                status.info(f'Registros: {len(seen)} · Fotos únicas: {len(photos)} · Pendientes: {pending}')
+                status.info(f'Registros: {len(seen)} · Fotos únicas: {len(photos)} · Galerías pendientes: {gallery_pending} · Pendientes: {pending}')
                 continue
-            if kind=='image' and item not in seen:
+            if kind=='page' and item not in scanned:
+                scanned.add(item); gallery_pending+=1; galleries.submit(scan,*item)
+            elif kind=='gallery_done': gallery_pending-=1
+            elif kind=='image' and item not in seen:
                 seen.add(item); pending+=1
                 downloads.submit(download,item)
             elif kind=='photo':
@@ -129,7 +138,6 @@ if 'photos' in st.session_state:
     st.subheader(f'{len(photos)} fotografías únicas verificadas')
     st.caption(f"Registros: {st.session_state.records} · No recuperados: {len(st.session_state.failed)}")
     if not photos: st.info('No se han recuperado fotografías en esta búsqueda.');st.stop()
-    size=st.selectbox('Fotos por página',[20,40,80],index=0)
     pages=(len(photos)+size-1)//size
     st.session_state.page=min(st.session_state.get('page',1),pages)
     def move(n): st.session_state.page=max(1,min(pages,st.session_state.page+n))
@@ -137,6 +145,7 @@ if 'photos' in st.session_state:
     c1.button('Anterior',on_click=move,args=(-1,),disabled=st.session_state.page<=1)
     c2.number_input('Página',min_value=1,max_value=pages,key='page',step=1)
     c3.button('Siguiente',on_click=move,args=(1,),disabled=st.session_state.page>=pages)
+    st.caption(f'Página {st.session_state.page} de {pages} · {len(photos)} fotos')
     start=(st.session_state.page-1)*size
     for i,p in enumerate(photos[start:start+size]):
         if i%2==0: cols=st.columns(2)

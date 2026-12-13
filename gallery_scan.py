@@ -17,7 +17,7 @@ class Parser(HTMLParser):
                 self.images.update(x.strip().split()[0] for x in v.split(',') if x.strip())
             elif (tag in ('img','source') and k in ('src','data-src','data-original','data-lazy-src')) or IMAGE.search(v):
                 self.images.add(v)
-            elif tag=='a' and k=='href': self.links.add(v)
+            elif (tag=='a' and k=='href') or (tag=='script' and k=='src') or (tag=='link' and k=='href' and 'stylesheet' in a.get('rel','')): self.links.add(v)
             elif k=='style': self.images.update(CSS.findall(v))
         if tag=='meta' and a.get('property') in ('og:image','twitter:image') and a.get('content'): self.images.add(a['content'])
 
@@ -36,7 +36,7 @@ def explore(domain,t,original):
         try:
             with requests.get('https://web.archive.org/web/'+t+'id_/'+page,timeout=(8,20),stream=True) as r:
                 r.raise_for_status()
-                if 'html' not in r.headers.get('Content-Type','').lower(): continue
+                if not any(x in r.headers.get('Content-Type','').lower() for x in ('html','text/','javascript','json','xml')): continue
                 body=r.raw.read(4000000,decode_content=True).decode(r.encoding or 'utf-8',errors='replace')
             p=Parser();p.feed(body)
             p.images.update(CSS.findall(body));p.images.update(LITERAL.findall(body.replace('\\/','/')))
@@ -49,5 +49,5 @@ def explore(domain,t,original):
                 u=normalize(page,v)
                 host=urlsplit(u).hostname or ''
                 if u and (host==root or host.endswith('.'+root)) and u not in seen and not IMAGE.search(u):
-                    if not re.search(r'\.(?:pdf|zip|mp4|mp3|css|js|xml)(?:[?#]|$)',u,re.I): todo.append(u)
+                    if not re.search(r'\.(?:pdf|zip|mp4|mp3)(?:[?#]|$)',u,re.I): todo.append(u)
         except (requests.RequestException,ValueError,OSError): continue

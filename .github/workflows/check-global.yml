@@ -1,0 +1,17 @@
+name: Check global search
+on: [push]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m py_compile app.py
+      - run: pip install -r requirements.txt
+      - run: |
+          python - <<'PY'
+          import requests
+          r=requests.get('https://api.openverse.org/v1/images/',params={'q':'"mountain landscape"','page_size':20},timeout=30)
+          r.raise_for_status()
+          print('Openverse results:',len(r.json()['results']))
+          assert r.json()['results']
+          PY

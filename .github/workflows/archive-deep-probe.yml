@@ -1,0 +1,58 @@
+name: Deep archive probe
+on:
+  push:
+    branches: [pruebas-recuperacion-7-2]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests beautifulsoup4 pillow
+      - run: |
+          python - <<'PY'
+          import requests, io
+          from bs4 import BeautifulSoup
+          from PIL import Image
+          from urllib.parse import urljoin, urlsplit
+          from concurrent.futures import ThreadPoolExecutor
+          def probe(name,url,params=None):
+              try:
+                  r=requests.get(url,params=params,timeout=35)
+                  print(name,r.status_code,len(r.content),r.text[:300] if 'html' not in r.headers.get('Content-Type','') else '',flush=True)
+                  return r
+              except requests.RequestException as e:
+                  print(name,str(e),flush=True)
+          def html():
+              original='https://skinography.net/'
+              t='20190719230124'
+              r=probe('Archived HTML','https://web.archive.org/web/'+t+'id_/'+original)
+              if r is None or not r.ok: return
+              soup=BeautifulSoup(r.content,'html.parser')
+              urls=set()
+              for tag in soup.find_all(['img','source']):
+                  for attr in ['src','data-src','data-original']:
+                      v=tag.get(attr)
+                      if v:
+                          u=urljoin(original,v)
+                          if urlsplit(u).scheme in ('http','https'): urls.add(u)
+              print('HTML image references',len(urls),flush=True)
+              for u in sorted(urls)[:8]:
+                  try:
+                      x=requests.get('https://web.archive.org/web/'+t+'id_/'+u,timeout=20)
+                      im=Image.open(io.BytesIO(x.content))
+                      im.verify()
+                      print('Verified image',x.status_code,len(x.content),flush=True)
+                  except Exception as e: print('Image unavailable',type(e).__name__,flush=True)
+          def cc():
+              for index in ['CC-MAIN-2023-50','CC-MAIN-2022-49','CC-MAIN-2019-51']:
+                  probe(index,'https://index.commoncrawl.org/'+index+'-index',{'url':'skinography.net','matchType':'domain','output':'json','showNumPages':'true'})
+          def cdx():
+              probe('Wayback image index','https://web.archive.org/cdx/search/cdx',{'url':'skinography.net','matchType':'domain','from':'2016','to':'2024','output':'json','filter':'mimetype:image/.*','limit':20,'showResumeKey':'true'})
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              list(pool.map(lambda f:f(),[html,cc,cdx]))
+          PY

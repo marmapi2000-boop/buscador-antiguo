@@ -100,9 +100,10 @@ if mode=='Por palabras en Internet':
         remember(words.strip())
         st.session_state.global_query=words.strip()
         st.session_state.global_page=1
-    if st.session_state.get('global_query'):
-        q=st.session_state.global_query
-        page=st.session_state.global_page
+    test_now=st.button('Probar todas las API',help='Consulta de prueba: landscape. Puede consumir créditos de las API configuradas.')
+    if test_now or st.session_state.get('global_query'):
+        q='landscape' if test_now else st.session_state.global_query
+        page=1 if test_now else st.session_state.global_page
         import os
         def get_key(name):
             try: return os.environ.get(name) or st.secrets.get(name,'')
@@ -111,7 +112,7 @@ if mode=='Por palabras en Internet':
         brave_key=get_key('BRAVE_SEARCH_API_KEY')
         flickr_key=get_key('FLICKR_API_KEY')
         @st.cache_data(ttl=600,show_spinner=False)
-        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain):
+        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain,probe=False):
             def openverse():
                 r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=25)
                 r.raise_for_status()
@@ -246,12 +247,26 @@ if mode=='Por palabras en Internet':
             if not _serp_key: messages.append('Google, Bing y DuckDuckGo: pendientes de clave SERPAPI_KEY')
             if not _brave_key: messages.append('Brave: pendiente de clave BRAVE_SEARCH_API_KEY')
             providers=[(name,fn) for name,fn in providers if name in selected and (not site_domain or name=='Google Imágenes' or (site_domain=='zenfolio.com' and name=='Zenfolio API'))]
+            import time
+            diagnostics=[]
+            def timed(fn):
+                start=time.monotonic()
+                try:
+                    return fn(),None,round(time.monotonic()-start,2)
+                except Exception as exc:
+                    return None,exc,round(time.monotonic()-start,2)
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                futures={pool.submit(fn):name for name,fn in providers}
+                futures={pool.submit(timed,fn):name for name,fn in providers}
                 for f in concurrent.futures.as_completed(futures):
                     name=futures[f]
                     try:
-                        items,has_more=f.result()
+                        outcome,error,elapsed=f.result()
+                        if error is not None:
+                            status=error.response.status_code if isinstance(error,requests.exceptions.HTTPError) and error.response is not None else type(error).__name__
+                            diagnostics.append({'Proveedor':name,'Estado':str(status),'Resultados':None,'Segundos':elapsed})
+                            raise error
+                        items,has_more=outcome
+                        diagnostics.append({'Proveedor':name,'Estado':'Respuesta válida' if items else 'Sin resultados','Resultados':len(items),'Segundos':elapsed})
                         more=more or has_more
                         for item in items: item['source']=name
                         results.extend(items)
@@ -275,8 +290,18 @@ if mode=='Por palabras en Internet':
                 return all(any(re.search(r'(?<!\w)'+re.escape(term)+r'(?!\w)',field) for field in fields) for term in terms)
             unique=list({i.get('url') or i.get('thumbnail'):i for i in results if matches(i)}.values())
             messages.append(f'Coincidencias verificadas en texto y direcciones: {len(unique)}')
-            return {'results':unique,'page_count':page+int(more),'messages':messages}
+            return {'results':unique,'page_count':page+int(more),'messages':messages,'diagnostics':diagnostics}
         try:
+            if test_now:
+                import time
+                with st.spinner('Probando proveedores desde Streamlit…'):
+                    data=global_search('landscape',1,20,serp_key,brave_key,flickr_key,tuple(n for g in groups.values() for n in g),'',time.time_ns())
+                st.subheader('Prueba de proveedores')
+                st.dataframe(data.get('diagnostics',[]),hide_index=True,use_container_width=True)
+                for msg in data.get('messages',[]):
+                    if 'pendiente' in msg: st.caption(msg)
+                st.caption('Una respuesta válida no garantiza cobertura completa. Los resultados se cuentan antes del filtro textual.')
+                st.stop()
             with st.spinner('Buscando fotografías…'):
                 data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''))
             images=data.get('results',[])

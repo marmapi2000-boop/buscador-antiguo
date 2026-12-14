@@ -135,7 +135,28 @@ if mode=='Por palabras en Internet':
                 r=requests.get('https://api.search.brave.com/res/v1/images/search',params={'q':q,'country':'ALL','count':200,'spellcheck':'false'},headers={'X-Subscription-Token':_brave_key},timeout=30)
                 r.raise_for_status()
                 return [{'title':x.get('title'),'url':(x.get('properties') or {}).get('url'),'thumbnail':(x.get('thumbnail') or {}).get('src'),'foreign_landing_url':x.get('url')} for x in r.json().get('results',[])],False
-            providers=[('Openverse',openverse),('Wikimedia Commons',commons)]
+            def internet_archive():
+                r=requests.get('https://archive.org/advancedsearch.php',params={'q':'mediatype:image AND ('+q+')','fl[]':['identifier','title','description'],'rows':size,'page':page,'output':'json'},timeout=25)
+                r.raise_for_status()
+                d=r.json()['response']
+                items=[]
+                for x in d.get('docs',[]):
+                    ident=x.get('identifier')
+                    if not ident: continue
+                    from urllib.parse import quote
+                    ident=quote(ident,safe='')
+                    items.append({'title':x.get('title'),'description':x.get('description'),'url':'https://archive.org/services/img/'+ident,'foreign_landing_url':'https://archive.org/details/'+ident})
+                return items,page*size<d.get('numFound',0)
+            def arquivo_images():
+                r=requests.get('https://arquivo.pt/imagesearch',params={'q':q,'maxItems':size,'offset':(page-1)*size},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                items=[]
+                for x in d.get('response_items',[]):
+                    url=x.get('imgLinkToArchive') or x.get('imgLinkToOriginal')
+                    if url: items.append({'title':x.get('pageTitle') or x.get('imgAlt'),'url':url,'foreign_landing_url':x.get('pageLinkToArchive')})
+                return items,len(items)>=size
+            providers=[('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
             if _serp_key:
                 for name,engine in [('Google Imágenes','google_images'),('Bing Imágenes','bing_images'),('DuckDuckGo Imágenes','duckduckgo_images')]:
                     providers.append((name,lambda engine=engine:serp(engine)))

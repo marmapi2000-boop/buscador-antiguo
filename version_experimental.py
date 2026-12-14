@@ -86,7 +86,7 @@ if mode=='Por imagen':
 if mode=='Por palabras en Internet':
     words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
     size=st.selectbox('Imágenes por página',[20,40],index=0)
-    groups={'Buscadores generales':['Google Imágenes','Bing Imágenes','DuckDuckGo Imágenes','Brave Imágenes'],'Archivos históricos':['Internet Archive','Arquivo.pt Images','Library of Congress'],'Colecciones abiertas y arte':['Openverse','Wikimedia Commons','Art Institute of Chicago'],'Comunidades fotográficas':['Flickr Commons'],'Bancos de fotografías':['Pexels','Pixabay','Unsplash']}
+    groups={'Buscadores generales':['Google Imágenes','Bing Imágenes','DuckDuckGo Imágenes','Brave Imágenes'],'Archivos históricos':['Internet Archive','Arquivo.pt Images','Library of Congress'],'Colecciones abiertas y arte':['Openverse','Wikimedia Commons','Art Institute of Chicago'],'Comunidades fotográficas':['Flickr Commons','Zenfolio API'],'Bancos de fotografías':['Pexels','Pixabay','Unsplash']}
     photo_sites={'Zenfolio':'zenfolio.com','500px':'500px.com','SmugMug':'smugmug.com','Photo.net':'photo.net','1x':'1x.com','Fotocommunity':'fotocommunity.com','YouPic':'youpic.com','Behance':'behance.net','DeviantArt':'deviantart.com','Flickr':'flickr.com'}
     site=st.selectbox('Comunidad fotográfica (búsqueda pública por dominio)',['Todas las fuentes']+list(photo_sites))
     if site!='Todas las fuentes':
@@ -190,7 +190,22 @@ if mode=='Por palabras en Internet':
                     if not url or str(x.get('ispublic'))!='1': continue
                     items.append({'title':x.get('title'),'description':(x.get('description') or {}).get('_content',''),'tags':x.get('tags'),'url':url,'thumbnail':x.get('url_m'),'foreign_landing_url':'https://www.flickr.com/photos/'+x['owner']+'/'+x['id']})
                 return items,page<int(p.get('pages',page))
-            providers=[('Art Institute of Chicago',art_institute),('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
+            def zenfolio():
+                agent='BuscadorAntiguo/7.0'
+                r=requests.post('https://api.zenfolio.com/api/1.8/zfapi.asmx',json={'method':'SearchPhotoByText','params':[None,'Rank',q,(page-1)*size,size],'id':1},headers={'User-Agent':agent,'X-Zenfolio-User-Agent':agent},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                if d.get('error'): raise ValueError('Zenfolio RPC error')
+                p=d.get('result') or {}
+                photos=p.get('Photos',[])
+                items=[]
+                for x in photos:
+                    if (x.get('AccessDescriptor') or {}).get('AccessType')!='Public' or x.get('IsCensored') or x.get('IsVideo'): continue
+                    link=x.get('PageUrl')
+                    if not link or urlparse(link).scheme!='https': continue
+                    items.append({'title':x.get('Title'),'description':x.get('Caption'),'tags':x.get('Keywords'),'url':link,'foreign_landing_url':link,'link_only':True})
+                return items,page*size<int(p.get('Total',page*size))
+            providers=[('Zenfolio API',zenfolio),('Art Institute of Chicago',art_institute),('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
             if _serp_key:
                 for name,engine in [('Google Imágenes','google_images'),('Bing Imágenes','bing_images'),('DuckDuckGo Imágenes','duckduckgo_images')]:
                     providers.append((name,lambda engine=engine:serp(engine)))
@@ -229,7 +244,7 @@ if mode=='Por palabras en Internet':
             if not _flickr_key: messages.append('Flickr Commons: pendiente de clave FLICKR_API_KEY')
             if not _serp_key: messages.append('Google, Bing y DuckDuckGo: pendientes de clave SERPAPI_KEY')
             if not _brave_key: messages.append('Brave: pendiente de clave BRAVE_SEARCH_API_KEY')
-            providers=[(name,fn) for name,fn in providers if name in selected and (not site_domain or name=='Google Imágenes')]
+            providers=[(name,fn) for name,fn in providers if name in selected and (not site_domain or name=='Google Imágenes' or (site_domain=='zenfolio.com' and name=='Zenfolio API'))]
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 futures={pool.submit(fn):name for name,fn in providers}
                 for f in concurrent.futures.as_completed(futures):
@@ -271,7 +286,7 @@ if mode=='Por palabras en Internet':
                 if i%2==0: cols=st.columns(2)
                 with cols[i%2]:
                     url=img.get('thumbnail') or img.get('url')
-                    if url: st.image(url)
+                    if url and not img.get('link_only'): st.image(url)
                     st.caption((img.get('title') or 'Fotografía')+' · '+img.get('source',''))
                     if img.get('foreign_landing_url'): st.link_button('Página original',img['foreign_landing_url'])
             st.caption('Resultados de proveedores disponibles, sujetos a su cobertura y políticas.')

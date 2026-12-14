@@ -87,6 +87,10 @@ if mode=='Por palabras en Internet':
     words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
     size=st.selectbox('Imágenes por página',[20,40],index=0)
     groups={'Buscadores generales':['Google Imágenes','Bing Imágenes','DuckDuckGo Imágenes','Brave Imágenes'],'Archivos históricos':['Internet Archive','Arquivo.pt Images','Library of Congress'],'Colecciones abiertas y arte':['Openverse','Wikimedia Commons','Art Institute of Chicago'],'Comunidades fotográficas':['Flickr Commons'],'Bancos de fotografías':['Pexels','Pixabay','Unsplash']}
+    photo_sites={'Zenfolio':'zenfolio.com','500px':'500px.com','SmugMug':'smugmug.com','Photo.net':'photo.net','1x':'1x.com','Fotocommunity':'fotocommunity.com','YouPic':'youpic.com','Behance':'behance.net','DeviantArt':'deviantart.com','Flickr':'flickr.com'}
+    site=st.selectbox('Comunidad fotográfica (búsqueda pública por dominio)',['Todas las fuentes']+list(photo_sites))
+    if site!='Todas las fuentes':
+        st.caption('Consulta mediante Google Imágenes; no es una API directa de la comunidad.')
     categories=st.multiselect('Grupos de fuentes',list(groups),default=list(groups))
     available=[name for group in categories for name in groups[group]]
     selected=st.multiselect('Proveedores',available,default=available,key='selected_providers_'+str(categories))
@@ -107,7 +111,7 @@ if mode=='Por palabras en Internet':
         brave_key=get_key('BRAVE_SEARCH_API_KEY')
         flickr_key=get_key('FLICKR_API_KEY')
         @st.cache_data(ttl=600,show_spinner=False)
-        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected):
+        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain):
             def openverse():
                 r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=25)
                 r.raise_for_status()
@@ -125,7 +129,7 @@ if mode=='Por palabras en Internet':
                     items.append({'title':p.get('title'),'thumbnail':info.get('thumburl'),'url':info.get('url'),'foreign_landing_url':info.get('descriptionurl')})
                 return items,'continue' in d
             def serp(engine):
-                params={'engine':engine,'q':q,'api_key':_serp_key}
+                params={'engine':engine,'q':q+(' site:'+site_domain if site_domain else ''),'api_key':_serp_key}
                 if engine=='google_images': params.update({'ijn':page-1,'safe':'active'})
                 elif page>1: return [],False
                 r=requests.get('https://serpapi.com/search.json',params=params,timeout=35)
@@ -225,7 +229,7 @@ if mode=='Por palabras en Internet':
             if not _flickr_key: messages.append('Flickr Commons: pendiente de clave FLICKR_API_KEY')
             if not _serp_key: messages.append('Google, Bing y DuckDuckGo: pendientes de clave SERPAPI_KEY')
             if not _brave_key: messages.append('Brave: pendiente de clave BRAVE_SEARCH_API_KEY')
-            providers=[(name,fn) for name,fn in providers if name in selected]
+            providers=[(name,fn) for name,fn in providers if name in selected and (not site_domain or name=='Google Imágenes')]
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 futures={pool.submit(fn):name for name,fn in providers}
                 for f in concurrent.futures.as_completed(futures):
@@ -253,7 +257,7 @@ if mode=='Por palabras en Internet':
             return {'results':unique,'page_count':page+int(more),'messages':messages}
         try:
             with st.spinner('Buscando fotografías…'):
-                data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected))
+                data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''))
             images=data.get('results',[])
             st.caption(f'{q} · Página {page}')
             for msg in data.get('messages',[]): st.write(msg)

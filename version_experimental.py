@@ -424,6 +424,7 @@ if 'rows' in st.session_state:
     else: images=[None]*len(batch)
     fingerprints=set()
     import hashlib
+    displayed=0
     for i,r in enumerate(batch):
         data=images[i]
         if verify and not data: continue
@@ -431,8 +432,10 @@ if 'rows' in st.session_state:
             digest=hashlib.sha256(data).hexdigest()
             if digest in fingerprints: continue
             fingerprints.add(digest)
-        if i%2==0: cols=st.columns(2)
-        with cols[i%2]:
+        if displayed%2==0: cols=st.columns(2)
+        with cols[displayed%2]:
             st.image(data if verify else r[3]);favorite(r[3],r[2],f'fav-{start+i}');st.caption(f'{start+i+1} · {r[0]} · {r[1][:8]}');st.link_button('Abrir captura',r[3])
+        displayed+=1
+    if displayed==0: st.info('No hay imágenes legibles en esta página. Puedes probar otra página o desactivar la verificación.')
     if verify: st.caption(f'{sum(x is not None for x in images)} archivos legibles de {len(batch)} registros antes de eliminar duplicados.')
     st.button('Página siguiente ↓',on_click=move,args=(1,),disabled=st.session_state.page>=pages)

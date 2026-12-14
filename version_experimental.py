@@ -99,8 +99,9 @@ if mode=='Por palabras en Internet':
             except Exception: return os.environ.get(name,'')
         serp_key=get_key('SERPAPI_KEY')
         brave_key=get_key('BRAVE_SEARCH_API_KEY')
+        flickr_key=get_key('FLICKR_API_KEY')
         @st.cache_data(ttl=600,show_spinner=False)
-        def global_search(q,page,size,_serp_key,_brave_key):
+        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key):
             def openverse():
                 r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=25)
                 r.raise_for_status()
@@ -167,12 +168,26 @@ if mode=='Por palabras en Internet':
                     url=base+'/'+x['image_id']+'/full/843,/0/default.jpg'
                     items.append({'title':x.get('title'),'description':x.get('artist_display'),'url':url,'foreign_landing_url':'https://www.artic.edu/artworks/'+str(x['id'])})
                 return items,page<d.get('pagination',{}).get('total_pages',page)
+            def flickr():
+                r=requests.get('https://www.flickr.com/services/rest/',params={'method':'flickr.photos.search','api_key':_flickr_key,'text':q,'media':'photos','safe_search':1,'is_commons':True,'sort':'relevance','extras':'description,tags,date_taken,owner_name,license,url_m,url_l','page':page,'per_page':size,'format':'json','nojsoncallback':1},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                if d.get('stat')!='ok': raise ValueError('Flickr API '+str(d.get('code','')))
+                p=d.get('photos',{})
+                items=[]
+                for x in p.get('photo',[]):
+                    url=x.get('url_l') or x.get('url_m')
+                    if not url or str(x.get('ispublic'))!='1': continue
+                    items.append({'title':x.get('title'),'description':(x.get('description') or {}).get('_content',''),'tags':x.get('tags'),'url':url,'thumbnail':x.get('url_m'),'foreign_landing_url':'https://www.flickr.com/photos/'+x['owner']+'/'+x['id']})
+                return items,page<int(p.get('pages',page))
             providers=[('Art Institute of Chicago',art_institute),('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
             if _serp_key:
                 for name,engine in [('Google Imágenes','google_images'),('Bing Imágenes','bing_images'),('DuckDuckGo Imágenes','duckduckgo_images')]:
                     providers.append((name,lambda engine=engine:serp(engine)))
             if _brave_key: providers.append(('Brave Imágenes',brave))
+            if _flickr_key: providers.append(('Flickr Commons',flickr))
             results=[]; messages=[]; more=False
+            if not _flickr_key: messages.append('Flickr Commons: pendiente de clave FLICKR_API_KEY')
             if not _serp_key: messages.append('Google, Bing y DuckDuckGo: pendientes de clave SERPAPI_KEY')
             if not _brave_key: messages.append('Brave: pendiente de clave BRAVE_SEARCH_API_KEY')
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -195,14 +210,14 @@ if mode=='Por palabras en Internet':
             terms=[clean(x) for x in phrases]+clean(rest).split()
             terms=[x for x in terms if x]
             def matches(item):
-                fields=[clean(item.get(k)) for k in ('title','url','foreign_landing_url','description')]
+                fields=[clean(item.get(k)) for k in ('title','url','foreign_landing_url','description','tags')]
                 return all(any(re.search(r'(?<!\w)'+re.escape(term)+r'(?!\w)',field) for field in fields) for term in terms)
             unique=list({i.get('url') or i.get('thumbnail'):i for i in results if matches(i)}.values())
             messages.append(f'Coincidencias verificadas en texto y direcciones: {len(unique)}')
             return {'results':unique,'page_count':page+int(more),'messages':messages}
         try:
             with st.spinner('Buscando fotografías…'):
-                data=global_search(q,page,size,serp_key,brave_key)
+                data=global_search(q,page,size,serp_key,brave_key,flickr_key)
             images=data.get('results',[])
             st.caption(f'{q} · Página {page}')
             for msg in data.get('messages',[]): st.write(msg)

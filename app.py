@@ -4,7 +4,49 @@ from urllib.parse import urlparse, unquote
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
 st.title('🔎 Buscador Antiguo 6.2 + frase exacta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
-mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet'],horizontal=True)
+mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen'],horizontal=True)
+if mode=='Por imagen':
+    import os
+    st.subheader('Buscar copias de una fotografía')
+    st.caption('Busca coincidencias de la imagen completa, no identidades ni caras similares.')
+    image_url=st.text_input('Dirección pública de la imagen (URL)')
+    uploaded=st.file_uploader('O previsualiza una foto de tu móvil',type=['jpg','jpeg','png','webp'])
+    if uploaded is not None:
+        st.image(uploaded)
+        st.info('La API requiere una URL pública. La foto local no se sube automáticamente a ningún servidor externo.')
+    if st.button('Buscar copias',type='primary'):
+        parsed=urlparse(image_url.strip())
+        if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password:
+            st.error('Introduce una URL pública de la fotografía.')
+        else:
+            try:
+                key=os.environ.get('SERPAPI_KEY') or st.secrets.get('SERPAPI_KEY','')
+                if not key:
+                    st.error('Falta configurar SERPAPI_KEY.')
+                else:
+                    with st.spinner('Buscando coincidencias exactas de la imagen…'):
+                        response=requests.get('https://serpapi.com/search.json',params={'engine':'google_lens','url':image_url.strip(),'type':'exact_matches','api_key':key},timeout=45)
+                        response.raise_for_status()
+                        data=response.json()
+                    if data.get('error'):
+                        st.error('El proveedor no pudo completar la búsqueda.')
+                    else:
+                        st.session_state.reverse_matches=data.get('exact_matches',[])
+                        st.session_state.reverse_url=image_url.strip()
+            except Exception as e:
+                st.error('Consulta no completada: '+type(e).__name__)
+    if st.session_state.get('reverse_url')==image_url.strip():
+        matches=st.session_state.get('reverse_matches',[])
+        st.write(f'{len(matches)} coincidencias devueltas por el proveedor')
+        for i,item in enumerate(matches):
+            if i%2==0: cols=st.columns(2)
+            with cols[i%2]:
+                thumb=item.get('thumbnail')
+                if thumb: st.image(thumb)
+                st.caption(item.get('title') or item.get('source') or 'Coincidencia')
+                link=item.get('link')
+                if link and urlparse(link).scheme in ('http','https'): st.link_button('Página de origen',link)
+    st.stop()
 if mode=='Por palabras en Internet':
     words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
     size=st.selectbox('Imágenes por página',[20,40],index=0)

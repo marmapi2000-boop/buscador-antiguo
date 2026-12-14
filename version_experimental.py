@@ -1,0 +1,387 @@
+import streamlit as st
+import requests, json, re, concurrent.futures, time
+from urllib.parse import urlparse, unquote
+st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
+st.title('🔎 Buscador Antiguo 7.0 experimental')
+st.session_state.setdefault('favorites',{})
+st.session_state.setdefault('history',[])
+st.session_state.setdefault('api_calls',0)
+def remember(value):
+    if value not in st.session_state.history: st.session_state.history.append(value)
+def favorite(url,title,key):
+    if st.button('Guardar favorito',key=key): st.session_state.favorites[url]=title
+with st.sidebar:
+    st.write('Consultas API iniciadas en esta sesión:',st.session_state.api_calls)
+    st.write('Historial de esta sesión')
+    for entry in st.session_state.history: st.caption(entry)
+    st.write('Favoritos de esta sesión')
+    for url,title in st.session_state.favorites.items(): st.link_button(title or 'Fotografía',url)
+    st.download_button('Exportar historial y favoritos',json.dumps({'history':st.session_state.history,'favorites':st.session_state.favorites},ensure_ascii=False),file_name='buscador.json')
+
+st.caption('Archivos históricos públicos · sin tope propio de resultados')
+mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen'],horizontal=True)
+if mode=='Por imagen':
+    import os
+    st.subheader('Buscar copias de una fotografía')
+    st.caption('Busca coincidencias de la imagen completa, no identidades ni caras similares.')
+    image_url=st.text_input('Dirección pública de la imagen (URL)')
+    uploaded=st.file_uploader('O previsualiza una foto de tu móvil',type=['jpg','jpeg','png','webp'])
+    if uploaded is not None:
+        st.image(uploaded)
+        st.info('La API requiere una URL pública. La foto local no se sube automáticamente a ningún servidor externo.')
+    if uploaded is not None:
+        candidates=st.file_uploader('Comparar con otras fotografías guardadas en tu móvil',type=['jpg','jpeg','png','webp'],accept_multiple_files=True)
+        if candidates and st.button('Comprobar copias locales'):
+            from PIL import Image, ImageOps
+            def fingerprint(file):
+                file.seek(0)
+                im=ImageOps.exif_transpose(Image.open(file)).convert('L').resize((9,8))
+                pixels=list(im.getdata())
+                return [pixels[y*9+x]>pixels[y*9+x+1] for y in range(8) for x in range(8)]
+            try:
+                reference=fingerprint(uploaded)
+                for candidate in candidates:
+                    try:
+                        score=sum(x!=y for x,y in zip(reference,fingerprint(candidate)))
+                        if score<=8:
+                            candidate.seek(0)
+                            st.image(candidate)
+                            st.caption(f'{candidate.name} · posible copia visual ({score}/64 diferencias)')
+                    except Exception: st.warning('No se pudo leer '+candidate.name)
+                st.caption('Comparación aproximada de imágenes completas; no identifica personas.')
+            except Exception: st.error('No se pudo leer la fotografía de referencia.')
+    if st.button('Buscar copias',type='primary'):
+        parsed=urlparse(image_url.strip())
+        if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password:
+            st.error('Introduce una URL pública de la fotografía.')
+        else:
+            try:
+                key=os.environ.get('SERPAPI_KEY') or st.secrets.get('SERPAPI_KEY','')
+                if not key:
+                    st.error('Falta configurar SERPAPI_KEY.')
+                else:
+                    with st.spinner('Buscando coincidencias exactas de la imagen…'):
+                        response=requests.get('https://serpapi.com/search.json',params={'engine':'google_lens','url':image_url.strip(),'type':'exact_matches','api_key':key},timeout=45)
+                        response.raise_for_status()
+                        data=response.json()
+                    if data.get('error'):
+                        st.error('El proveedor no pudo completar la búsqueda.')
+                    else:
+                        st.session_state.reverse_matches=data.get('exact_matches',[])
+                        st.session_state.reverse_url=image_url.strip()
+            except Exception as e:
+                st.error('Consulta no completada: '+type(e).__name__)
+    if st.session_state.get('reverse_url')==image_url.strip():
+        matches=st.session_state.get('reverse_matches',[])
+        st.write(f'{len(matches)} coincidencias devueltas por el proveedor')
+        for i,item in enumerate(matches):
+            if i%2==0: cols=st.columns(2)
+            with cols[i%2]:
+                thumb=item.get('thumbnail')
+                if thumb: st.image(thumb)
+                st.caption(item.get('title') or item.get('source') or 'Coincidencia')
+                link=item.get('link')
+                if link and urlparse(link).scheme in ('http','https'): st.link_button('Página de origen',link)
+    st.stop()
+if mode=='Por palabras en Internet':
+    words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
+    size=st.selectbox('Imágenes por página',[20,40],index=0)
+    if st.button('Buscar imágenes',type='primary') and words.strip():
+        remember(words.strip())
+        st.session_state.global_query=words.strip()
+        st.session_state.global_page=1
+    if st.session_state.get('global_query'):
+        q=st.session_state.global_query
+        page=st.session_state.global_page
+        import os
+        def get_key(name):
+            try: return os.environ.get(name) or st.secrets.get(name,'')
+            except Exception: return os.environ.get(name,'')
+        serp_key=get_key('SERPAPI_KEY')
+        brave_key=get_key('BRAVE_SEARCH_API_KEY')
+        @st.cache_data(ttl=600,show_spinner=False)
+        def global_search(q,page,size,_serp_key,_brave_key):
+            def openverse():
+                r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                return d.get('results',[]),page<d.get('page_count',page)
+            def commons():
+                r=requests.get('https://commons.wikimedia.org/w/api.php',params={'action':'query','generator':'search','gsrsearch':q,'gsrnamespace':6,'gsrlimit':size,'gsroffset':(page-1)*size,'prop':'imageinfo','iiprop':'url|mime','iiurlwidth':600,'format':'json'},headers={'User-Agent':'BuscadorAntiguo/6.2 (public image search)'},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                if 'error' in d: raise ValueError(d['error'].get('info','API error'))
+                items=[]
+                for p in d.get('query',{}).get('pages',{}).values():
+                    info=p.get('imageinfo',[{}])[0]
+                    if not info.get('mime','').startswith('image/'): continue
+                    items.append({'title':p.get('title'),'thumbnail':info.get('thumburl'),'url':info.get('url'),'foreign_landing_url':info.get('descriptionurl')})
+                return items,'continue' in d
+            def serp(engine):
+                params={'engine':engine,'q':q,'api_key':_serp_key}
+                if engine=='google_images': params.update({'ijn':page-1,'safe':'active'})
+                elif page>1: return [],False
+                r=requests.get('https://serpapi.com/search.json',params=params,timeout=35)
+                r.raise_for_status()
+                d=r.json()
+                if d.get('error'): raise ValueError('Error del proveedor')
+                items=[]
+                for x in d.get('images_results',[]):
+                    url=x.get('original') or x.get('image') or x.get('thumbnail')
+                    if url: items.append({'url':url,'thumbnail':x.get('thumbnail'),'title':x.get('title'),'foreign_landing_url':x.get('link') or x.get('source_url')})
+                return items,engine=='google_images' and bool(d.get('serpapi_pagination',{}).get('next'))
+            def brave():
+                if page>1: return [],False
+                r=requests.get('https://api.search.brave.com/res/v1/images/search',params={'q':q,'country':'ALL','count':200,'spellcheck':'false'},headers={'X-Subscription-Token':_brave_key},timeout=30)
+                r.raise_for_status()
+                return [{'title':x.get('title'),'url':(x.get('properties') or {}).get('url'),'thumbnail':(x.get('thumbnail') or {}).get('src'),'foreign_landing_url':x.get('url')} for x in r.json().get('results',[])],False
+            providers=[('Openverse',openverse),('Wikimedia Commons',commons)]
+            if _serp_key:
+                for name,engine in [('Google Imágenes','google_images'),('Bing Imágenes','bing_images'),('DuckDuckGo Imágenes','duckduckgo_images')]:
+                    providers.append((name,lambda engine=engine:serp(engine)))
+            if _brave_key: providers.append(('Brave Imágenes',brave))
+            results=[]; messages=[]; more=False
+            if not _serp_key: messages.append('Google, Bing y DuckDuckGo: pendientes de clave SERPAPI_KEY')
+            if not _brave_key: messages.append('Brave: pendiente de clave BRAVE_SEARCH_API_KEY')
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                futures={pool.submit(fn):name for name,fn in providers}
+                for f in concurrent.futures.as_completed(futures):
+                    name=futures[f]
+                    try:
+                        items,has_more=f.result()
+                        more=more or has_more
+                        for item in items: item['source']=name
+                        results.extend(items)
+                        messages.append(f'{name}: {len(items)} resultados')
+                    except Exception as e: messages.append(f'{name}: consulta fallida ({type(e).__name__})')
+            import unicodedata
+            def clean(value):
+                value=unicodedata.normalize('NFKC',unquote(str(value or ''))).casefold()
+                return ' '.join(re.sub(r'[^\w]+|_',' ',value).split())
+            phrases=re.findall(r'["“]([^"”]+)["”]',q)
+            rest=re.sub(r'["“][^"”]+["”]',' ',q)
+            terms=[clean(x) for x in phrases]+clean(rest).split()
+            terms=[x for x in terms if x]
+            def matches(item):
+                fields=[clean(item.get(k)) for k in ('title','url','foreign_landing_url','description')]
+                return all(any(re.search(r'(?<!\w)'+re.escape(term)+r'(?!\w)',field) for field in fields) for term in terms)
+            unique=list({i.get('url') or i.get('thumbnail'):i for i in results if matches(i)}.values())
+            messages.append(f'Coincidencias verificadas en texto y direcciones: {len(unique)}')
+            return {'results':unique,'page_count':page+int(more),'messages':messages}
+        try:
+            with st.spinner('Buscando fotografías…'):
+                data=global_search(q,page,size,serp_key,brave_key)
+            images=data.get('results',[])
+            st.caption(f'{q} · Página {page}')
+            for msg in data.get('messages',[]): st.write(msg)
+            if not images: st.info('No hay coincidencias exactas en esta página. Si Siguiente está disponible, puedes revisar más resultados.')
+            def global_move(n):
+                st.session_state.global_page=max(1,st.session_state.global_page+n)
+            left,right=st.columns(2)
+            left.button('Anterior',on_click=global_move,args=(-1,),disabled=page<=1)
+            right.button('Siguiente',on_click=global_move,args=(1,),disabled=page>=data.get('page_count',page))
+            for i,img in enumerate(images):
+                if i%2==0: cols=st.columns(2)
+                with cols[i%2]:
+                    url=img.get('thumbnail') or img.get('url')
+                    if url: st.image(url)
+                    st.caption((img.get('title') or 'Fotografía')+' · '+img.get('source',''))
+                    if img.get('foreign_landing_url'): st.link_button('Página original',img['foreign_landing_url'])
+            st.caption('Resultados de proveedores disponibles, sujetos a su cobertura y políticas.')
+        except Exception as e:
+            st.error(f'No se pudo consultar Openverse: {e}')
+    st.stop()
+domain=st.text_input('Dominio o dirección de página','skinography.net')
+st.caption('Admite dominios y direcciones completas. Para una página concreta busca imágenes archivadas bajo su ruta; no incluye automáticamente imágenes alojadas en otras rutas.')
+a,b=st.slider('Años',1996,2026,(2016,2024))
+BATCH=500
+phrase=st.text_input('Frase exacta (opcional)',placeholder='"sesión de estudio"')
+st.caption('Busca en nombres y rutas de imágenes archivadas; no reconoce texto dentro de la foto ni descripciones de páginas.')
+
+def normalized(value):
+    return ' '.join(re.sub(r'[_-]+',' ',unquote(value)).casefold().split())
+
+def query(source,domain,a,b):
+    way=source=='Wayback Machine'
+    endpoint='https://web.archive.org/cdx/search/cdx' if way else 'https://arquivo.pt/wayback/cdx'
+    out=[]; seen=set(); offset=0; resume=None
+    try:
+        while True:
+            params={'url':domain,'matchType':'prefix' if '/' in domain else 'domain','from':a,'to':b,'output':'json','limit':BATCH,'filter':['statuscode:200','mimetype:image/.*'] if way else ['=status:200','~mime:image/.*']}
+            if way:
+                params['showResumeKey']='true'
+                if resume: params['resumeKey']=resume
+            else: params['offset']=offset
+            r=requests.get(endpoint,params=params,timeout=60,headers={'User-Agent':'BuscadorAntiguo/6.2'});r.raise_for_status()
+            if not r.text.strip(): break
+            if way:
+                data=r.json(); rows=[]; nextkey=None
+                if not data: break
+                for x in data[1:]:
+                    if isinstance(x,list) and len(x)==len(data[0]): rows.append(dict(zip(data[0],x)))
+                    elif isinstance(x,list) and len(x)==1: nextkey=x[0]
+            else:
+                rows=[json.loads(x) for x in r.text.splitlines() if x.strip()]
+            if not rows: break
+            fresh=0
+            for x in rows:
+                u=x.get('original') or x.get('url'); t=x.get('timestamp','')
+                if not u or not re.fullmatch(r'\d{14}',t) or urlparse(u).scheme not in ('http','https'): continue
+                if (u,t) in seen: continue
+                seen.add((u,t)); fresh+=1
+                out.append((source,t,u,('https://web.archive.org/web/' if way else 'https://arquivo.pt/wayback/')+t+'id_/'+u))
+            if not fresh: return out,'Paginación repetida o sin registros válidos; cobertura no confirmada'
+            if way:
+                if not nextkey: break
+                if nextkey==resume: return out,'Cursor repetido; cobertura no confirmada'
+                resume=nextkey
+            else:
+                if len(rows)<BATCH: break
+                offset+=len(rows)
+            time.sleep(.5)
+        return out,'Fin de resultados devueltos por el proveedor'
+    except Exception as e: return out,f'Consulta incompleta: {type(e).__name__}: {e}'
+
+explore=st.checkbox('Explorar galerías enlazadas (experimental)',value=False)
+def explore_archived(target,a,b):
+    from html.parser import HTMLParser
+    from urllib.parse import urljoin
+    from collections import deque
+    class Parser(HTMLParser):
+        def __init__(self):
+            super().__init__(); self.images=[]; self.links=[]
+        def handle_starttag(self,tag,attrs):
+            d=dict(attrs)
+            if tag in ('img','source'):
+                for k in ('src','data-src','data-original'):
+                    if d.get(k): self.images.append(d[k])
+                for k in ('srcset','data-srcset'):
+                    for part in (d.get(k) or '').split(','):
+                        if part.strip(): self.images.append(part.strip().split()[0])
+            if tag=='a' and d.get('href'): self.links.append(d['href'])
+    endpoint='https://web.archive.org/cdx/search/cdx'
+    host=urlparse('https://'+target).hostname
+    queue=deque(['https://'+target]); visited=set(); found={}; failures=0
+    session=requests.Session()
+    session.headers['User-Agent']='BuscadorAntiguo/6.2'
+    def original(base,ref):
+        u=urljoin(base,ref)
+        m=re.match(r'https?://web\.archive\.org/web/\d+(?:[a-z_]+)?/(https?://.*)',u)
+        return m.group(1) if m else u
+    while queue:
+        page=queue.popleft()
+        if page in visited: continue
+        visited.add(page)
+        try:
+            resp=session.get(endpoint,params={'url':page,'matchType':'exact','from':a,'to':b,'output':'json','fl':'timestamp,original','filter':['statuscode:200','mimetype:text/html'],'collapse':'digest'},timeout=25)
+            resp.raise_for_status()
+            captures=resp.json() if resp.text.strip() else []
+            for t,u in captures[1:]:
+                try:
+                    replay='https://web.archive.org/web/'+t+'id_/'+u
+                    rr=session.get(replay,timeout=25);rr.raise_for_status()
+                    if 'text/html' not in rr.headers.get('Content-Type',''): continue
+                    p=Parser();p.feed(rr.text)
+                    for ref in p.images+p.links:
+                        img=original(u,ref)
+                        if urlparse(img).scheme not in ('http','https'): continue
+                        if ref in p.images or re.search(r'\.(?:jpg|jpeg|png|gif|webp|avif)(?:$|\?)',img,re.I):
+                            found.setdefault(img,('Wayback Machine',t,img,'https://web.archive.org/web/'+t+'id_/'+img))
+                        elif ref in p.links:
+                            parsed=urlparse(img)
+                            if (parsed.hostname or '').removeprefix('www.')==(host or '').removeprefix('www.') and re.search(r'galer|gallery|album|portfolio|/fp\d+|[?&]page=',img,re.I):
+                                if re.search(r'logout|login|delete|register',img,re.I): continue
+                                img=img.split('#')[0]
+                                if img not in visited: queue.append(img)
+                except Exception: failures+=1
+                time.sleep(.3)
+        except Exception: failures+=1
+    return list(found.values()),f'Exploración: {len(visited)} páginas consultadas, {len(found)} referencias de imágenes no verificadas, {failures} errores'
+
+if st.button('Buscar fotografías archivadas',type='primary'):
+    raw=domain.strip()
+    try:
+        parsed=urlparse(raw if '://' in raw else 'https://'+raw)
+        host=parsed.hostname or ''
+        if parsed.scheme not in ('http','https') or parsed.username or parsed.password or parsed.port or not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}',host): raise ValueError()
+        path=parsed.path.rstrip('/')
+        d=host+path+('?' + parsed.query if parsed.query else '')
+        if parsed.query and not path: d=host+'/?'+parsed.query
+    except ValueError:
+        st.error('Introduce un dominio o una dirección web válida.');st.stop()
+    if '/' in d: st.info('Búsqueda por ruta de URL archivada; las imágenes guardadas fuera de esta ruta pueden no aparecer.')
+    remember(d)
+    st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
+    with st.spinner('Recorriendo los índices por lotes… puede tardar varios minutos'):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures={pool.submit(query,s,d,a,b):s for s in ['Wayback Machine','Arquivo.pt']}
+            for f in concurrent.futures.as_completed(futures):
+                rows,msg=f.result();st.session_state.rows.extend(rows);st.session_state.errors.append(f'{futures[f]}: {len(rows)} registros · {msg}')
+    if explore:
+        with st.spinner('Explorando páginas y galerías públicas archivadas…'):
+            extra,msg=explore_archived(d,a,b)
+            st.session_state.rows.extend(extra)
+            st.session_state.errors.append(msg)
+for msg in st.session_state.get('errors',[]): st.write(msg)
+if 'rows' in st.session_state:
+    rows=list(dict.fromkeys(st.session_state.rows))
+    term=normalized(phrase.strip().strip('\"“”').strip())
+    if term:
+        pattern=r'(?<!\w)'+re.escape(term)+r'(?!\w)'
+        rows=[r for r in rows if re.search(pattern,normalized(urlparse(r[2]).path+' '+urlparse(r[2]).query))]
+    if st.checkbox('Agrupar capturas de la misma URL',value=False): rows=list({r[2]:r for r in rows}.values())
+    verify=st.checkbox('Verificar imágenes de la página y recuperar otras capturas',value=True)
+    st.subheader(f'{len(rows)} registros (verificación por página)')
+    if not rows: st.info('No hay registros coincidentes. Revisa la frase o los diagnósticos.');st.stop()
+    size=st.selectbox('Registros por página',[20,40,80,160],index=1)
+    pages=(len(rows)+size-1)//size
+    if st.session_state.get('page',1)>pages: st.session_state.page=pages
+    def move(n): st.session_state.page=max(1,min(pages,st.session_state.page+n))
+    c1,c2,c3=st.columns(3)
+    c1.button('Anterior',on_click=move,args=(-1,),disabled=st.session_state.page<=1)
+    c2.number_input('Página',min_value=1,max_value=pages,key='page',step=1)
+    c3.button('Siguiente',on_click=move,args=(1,),disabled=st.session_state.page>=pages)
+    start=(st.session_state.page-1)*size
+    st.caption(f'Registros {start+1}–{min(start+size,len(rows))} de {len(rows)} · Página {st.session_state.page}/{pages}')
+    @st.cache_data(ttl=1800,show_spinner=False)
+    def verified(url):
+        from PIL import Image
+        from io import BytesIO
+        try:
+            with requests.get(url,timeout=12,stream=True) as resp:
+                resp.raise_for_status()
+                data=bytearray()
+                for chunk in resp.iter_content(65536):
+                    data.extend(chunk)
+                    if len(data)>15000000: return None
+            im=Image.open(BytesIO(data));im.verify()
+            return bytes(data)
+        except Exception: return None
+    batch=rows[start:start+size]
+    def recover(r):
+        data=verified(r[3])
+        if data: return data
+        for other in rows:
+            if other[2]==r[2] and other[3]!=r[3]:
+                data=verified(other[3])
+                if data: return data
+        return None
+    if verify:
+        with st.spinner('Verificando fotografías de esta página…'):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                images=list(pool.map(recover,batch))
+    else: images=[None]*len(batch)
+    fingerprints=set()
+    import hashlib
+    for i,r in enumerate(batch):
+        data=images[i]
+        if verify and not data: continue
+        if data:
+            digest=hashlib.sha256(data).hexdigest()
+            if digest in fingerprints: continue
+            fingerprints.add(digest)
+        if i%2==0: cols=st.columns(2)
+        with cols[i%2]:
+            st.image(data if verify else r[3]);favorite(r[3],r[2],f'fav-{start+i}');st.caption(f'{start+i+1} · {r[0]} · {r[1][:8]}');st.link_button('Abrir captura',r[3])
+    if verify: st.caption(f'{sum(x is not None for x in images)} archivos legibles de {len(batch)} registros antes de eliminar duplicados.')
+    st.button('Página siguiente ↓',on_click=move,args=(1,),disabled=st.session_state.page>=pages)

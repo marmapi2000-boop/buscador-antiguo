@@ -2,7 +2,22 @@ import streamlit as st
 import requests, json, re, concurrent.futures, time
 from urllib.parse import urlparse, unquote
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
-st.title('🔎 Buscador Antiguo 6.2 + frase exacta')
+st.title('🔎 Buscador Antiguo 7.0 experimental')
+st.session_state.setdefault('favorites',{})
+st.session_state.setdefault('history',[])
+st.session_state.setdefault('api_calls',0)
+def remember(value):
+    if value not in st.session_state.history: st.session_state.history.append(value)
+def favorite(url,title,key):
+    if st.button('Guardar favorito',key=key): st.session_state.favorites[url]=title
+with st.sidebar:
+    st.write('Consultas API iniciadas en esta sesión:',st.session_state.api_calls)
+    st.write('Historial de esta sesión')
+    for entry in st.session_state.history: st.caption(entry)
+    st.write('Favoritos de esta sesión')
+    for url,title in st.session_state.favorites.items(): st.link_button(title or 'Fotografía',url)
+    st.download_button('Exportar historial y favoritos',json.dumps({'history':st.session_state.history,'favorites':st.session_state.favorites},ensure_ascii=False),file_name='buscador.json')
+
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
 mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen'],horizontal=True)
 if mode=='Por imagen':
@@ -72,6 +87,7 @@ if mode=='Por palabras en Internet':
     words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
     size=st.selectbox('Imágenes por página',[20,40],index=0)
     if st.button('Buscar imágenes',type='primary') and words.strip():
+        remember(words.strip())
         st.session_state.global_query=words.strip()
         st.session_state.global_page=1
     if st.session_state.get('global_query'):
@@ -294,6 +310,7 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     except ValueError:
         st.error('Introduce un dominio o una dirección web válida.');st.stop()
     if '/' in d: st.info('Búsqueda por ruta de URL archivada; las imágenes guardadas fuera de esta ruta pueden no aparecer.')
+    remember(d)
     st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
     with st.spinner('Recorriendo los índices por lotes… puede tardar varios minutos'):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -313,7 +330,8 @@ if 'rows' in st.session_state:
         pattern=r'(?<!\w)'+re.escape(term)+r'(?!\w)'
         rows=[r for r in rows if re.search(pattern,normalized(urlparse(r[2]).path+' '+urlparse(r[2]).query))]
     if st.checkbox('Agrupar capturas de la misma URL',value=False): rows=list({r[2]:r for r in rows}.values())
-    st.subheader(f'{len(rows)} registros (no imágenes verificadas)')
+    verify=st.checkbox('Verificar imágenes de la página y recuperar otras capturas',value=True)
+    st.subheader(f'{len(rows)} registros (verificación por página)')
     if not rows: st.info('No hay registros coincidentes. Revisa la frase o los diagnósticos.');st.stop()
     size=st.selectbox('Registros por página',[20,40,80,160],index=1)
     pages=(len(rows)+size-1)//size
@@ -325,8 +343,45 @@ if 'rows' in st.session_state:
     c3.button('Siguiente',on_click=move,args=(1,),disabled=st.session_state.page>=pages)
     start=(st.session_state.page-1)*size
     st.caption(f'Registros {start+1}–{min(start+size,len(rows))} de {len(rows)} · Página {st.session_state.page}/{pages}')
-    for i,r in enumerate(rows[start:start+size]):
+    @st.cache_data(ttl=1800,show_spinner=False)
+    def verified(url):
+        from PIL import Image
+        from io import BytesIO
+        try:
+            with requests.get(url,timeout=12,stream=True) as resp:
+                resp.raise_for_status()
+                data=bytearray()
+                for chunk in resp.iter_content(65536):
+                    data.extend(chunk)
+                    if len(data)>15000000: return None
+            im=Image.open(BytesIO(data));im.verify()
+            return bytes(data)
+        except Exception: return None
+    batch=rows[start:start+size]
+    def recover(r):
+        data=verified(r[3])
+        if data: return data
+        for other in rows:
+            if other[2]==r[2] and other[3]!=r[3]:
+                data=verified(other[3])
+                if data: return data
+        return None
+    if verify:
+        with st.spinner('Verificando fotografías de esta página…'):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                images=list(pool.map(recover,batch))
+    else: images=[None]*len(batch)
+    fingerprints=set()
+    import hashlib
+    for i,r in enumerate(batch):
+        data=images[i]
+        if verify and not data: continue
+        if data:
+            digest=hashlib.sha256(data).hexdigest()
+            if digest in fingerprints: continue
+            fingerprints.add(digest)
         if i%2==0: cols=st.columns(2)
         with cols[i%2]:
-            st.image(r[3]);st.caption(f'{start+i+1} · {r[0]} · {r[1][:8]}');st.link_button('Abrir captura',r[3])
+            st.image(data if verify else r[3]);favorite(r[3],r[2],f'fav-{start+i}');st.caption(f'{start+i+1} · {r[0]} · {r[1][:8]}');st.link_button('Abrir captura',r[3])
+    if verify: st.caption(f'{sum(x is not None for x in images)} archivos legibles de {len(batch)} registros antes de eliminar duplicados.')
     st.button('Página siguiente ↓',on_click=move,args=(1,),disabled=st.session_state.page>=pages)

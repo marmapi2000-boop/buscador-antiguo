@@ -156,7 +156,18 @@ if mode=='Por palabras en Internet':
                     url=x.get('imgLinkToArchive') or x.get('imgLinkToOriginal')
                     if url: items.append({'title':x.get('pageTitle') or x.get('imgAlt'),'url':url,'foreign_landing_url':x.get('pageLinkToArchive')})
                 return items,len(items)>=size
-            providers=[('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
+            def art_institute():
+                r=requests.get('https://api.artic.edu/api/v1/artworks/search',params={'q':q,'page':page,'limit':size,'fields':'id,title,image_id,artist_display,is_public_domain'},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                base=d.get('config',{}).get('iiif_url','https://www.artic.edu/iiif/2')
+                items=[]
+                for x in d.get('data',[]):
+                    if not x.get('image_id') or not x.get('is_public_domain'): continue
+                    url=base+'/'+x['image_id']+'/full/843,/0/default.jpg'
+                    items.append({'title':x.get('title'),'description':x.get('artist_display'),'url':url,'foreign_landing_url':'https://www.artic.edu/artworks/'+str(x['id'])})
+                return items,page<d.get('pagination',{}).get('total_pages',page)
+            providers=[('Art Institute of Chicago',art_institute),('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
             if _serp_key:
                 for name,engine in [('Google Imágenes','google_images'),('Bing Imágenes','bing_images'),('DuckDuckGo Imágenes','duckduckgo_images')]:
                     providers.append((name,lambda engine=engine:serp(engine)))

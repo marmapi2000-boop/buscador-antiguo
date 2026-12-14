@@ -233,6 +233,16 @@ st.caption('Busca en nombres y rutas de imágenes archivadas; no reconoce texto 
 def normalized(value):
     return ' '.join(re.sub(r'[_-]+',' ',unquote(value)).casefold().split())
 
+def archive_get(endpoint, **kwargs):
+    for attempt in range(3):
+        try:
+            response=requests.get(endpoint,**kwargs)
+            response.raise_for_status()
+            return response
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if attempt==2: raise
+            time.sleep(2**attempt)
+
 def query(source,domain,a,b):
     way=source=='Wayback Machine'
     endpoint='https://web.archive.org/cdx/search/cdx' if way else 'https://arquivo.pt/wayback/cdx'
@@ -244,7 +254,7 @@ def query(source,domain,a,b):
                 params['showResumeKey']='true'
                 if resume: params['resumeKey']=resume
             else: params['offset']=offset
-            r=requests.get(endpoint,params=params,timeout=60,headers={'User-Agent':'BuscadorAntiguo/6.2'});r.raise_for_status()
+            r=archive_get(endpoint,params=params,timeout=60,headers={'User-Agent':'BuscadorAntiguo/7.0'})
             if not r.text.strip(): break
             if way:
                 data=r.json(); rows=[]; nextkey=None
@@ -272,7 +282,10 @@ def query(source,domain,a,b):
                 offset+=len(rows)
             time.sleep(.5)
         return out,'Fin de resultados devueltos por el proveedor'
-    except Exception as e: return out,f'Consulta incompleta: {type(e).__name__}: {e}'
+    except requests.exceptions.ConnectionError: return out,'Consulta incompleta: conexión rechazada o no disponible tras 3 intentos'
+    except requests.exceptions.Timeout: return out,'Consulta incompleta: tiempo de espera agotado tras 3 intentos'
+    except requests.exceptions.HTTPError as e: return out,f'Consulta incompleta: HTTP {e.response.status_code}'
+    except Exception as e: return out,f'Consulta incompleta: {type(e).__name__}'
 
 explore=st.checkbox('Explorar galerías enlazadas (experimental)',value=False)
 def explore_archived(target,a,b):
@@ -354,7 +367,9 @@ if st.button('Buscar fotografías archivadas',type='primary'):
             extra,msg=explore_archived(d,a,b)
             st.session_state.rows.extend(extra)
             st.session_state.errors.append(msg)
-for msg in st.session_state.get('errors',[]): st.write(msg)
+for msg in st.session_state.get('errors',[]):
+    if 'Consulta incompleta' in msg or 'cobertura no confirmada' in msg: st.warning(msg)
+    else: st.write(msg)
 if 'rows' in st.session_state:
     rows=list(dict.fromkeys(st.session_state.rows))
     term=normalized(phrase.strip().strip('\"“”').strip())
@@ -364,7 +379,11 @@ if 'rows' in st.session_state:
     if st.checkbox('Agrupar capturas de la misma URL',value=False): rows=list({r[2]:r for r in rows}.values())
     verify=st.checkbox('Verificar imágenes de la página y recuperar otras capturas',value=True)
     st.subheader(f'{len(rows)} registros (verificación por página)')
-    if not rows: st.info('No hay registros coincidentes. Revisa la frase o los diagnósticos.');st.stop()
+    if not rows:
+        if any('Consulta incompleta' in m or 'cobertura no confirmada' in m for m in st.session_state.get('errors',[])):
+            st.warning('No se puede confirmar la ausencia de fotografías: al menos un índice no completó la consulta.')
+        else: st.info('Los índices consultados no devolvieron registros coincidentes.')
+        st.stop()
     size=st.selectbox('Registros por página',[20,40,80,160],index=1)
     pages=(len(rows)+size-1)//size
     if st.session_state.get('page',1)>pages: st.session_state.page=pages

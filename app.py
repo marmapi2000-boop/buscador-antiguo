@@ -14,6 +14,27 @@ if mode=='Por imagen':
     if uploaded is not None:
         st.image(uploaded)
         st.info('La API requiere una URL pública. La foto local no se sube automáticamente a ningún servidor externo.')
+    if uploaded is not None:
+        candidates=st.file_uploader('Comparar con otras fotografías guardadas en tu móvil',type=['jpg','jpeg','png','webp'],accept_multiple_files=True)
+        if candidates and st.button('Comprobar copias locales'):
+            from PIL import Image, ImageOps
+            def fingerprint(file):
+                file.seek(0)
+                im=ImageOps.exif_transpose(Image.open(file)).convert('L').resize((9,8))
+                pixels=list(im.getdata())
+                return [pixels[y*9+x]>pixels[y*9+x+1] for y in range(8) for x in range(8)]
+            try:
+                reference=fingerprint(uploaded)
+                for candidate in candidates:
+                    try:
+                        score=sum(x!=y for x,y in zip(reference,fingerprint(candidate)))
+                        if score<=8:
+                            candidate.seek(0)
+                            st.image(candidate)
+                            st.caption(f'{candidate.name} · posible copia visual ({score}/64 diferencias)')
+                    except Exception: st.warning('No se pudo leer '+candidate.name)
+                st.caption('Comparación aproximada de imágenes completas; no identifica personas.')
+            except Exception: st.error('No se pudo leer la fotografía de referencia.')
     if st.button('Buscar copias',type='primary'):
         parsed=urlparse(image_url.strip())
         if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password:

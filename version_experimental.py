@@ -186,7 +186,36 @@ if mode=='Por palabras en Internet':
                     providers.append((name,lambda engine=engine:serp(engine)))
             if _brave_key: providers.append(('Brave Imágenes',brave))
             if _flickr_key: providers.append(('Flickr Commons',flickr))
-            results=[]; messages=[]; more=False
+            def loc():
+                r=requests.get('https://www.loc.gov/photos/',params={'q':q,'fo':'json','sp':page,'c':size},timeout=25)
+                r.raise_for_status()
+                d=r.json()
+                items=[]
+                for x in d.get('results',[]):
+                    urls=x.get('image_url') or []
+                    if isinstance(urls,str): urls=[urls]
+                    if not urls: continue
+                    items.append({'title':x.get('title'),'description':x.get('description'),'tags':x.get('subject'),'url':urls[-1],'foreign_landing_url':x.get('url') or x.get('id')})
+                return items,bool(d.get('pagination',{}).get('next'))
+            providers.append(('Library of Congress',loc))
+            def stock(name,key):
+                if name=='Pexels':
+                    r=requests.get('https://api.pexels.com/v1/search',params={'query':q,'page':page,'per_page':size},headers={'Authorization':key},timeout=25)
+                    r.raise_for_status(); d=r.json()
+                    return [{'title':x.get('alt') or 'Fotografía','description':x.get('photographer'),'url':x['src']['large'],'thumbnail':x['src']['medium'],'foreign_landing_url':x.get('url')} for x in d.get('photos',[])],bool(d.get('next_page'))
+                if name=='Pixabay':
+                    r=requests.get('https://pixabay.com/api/',params={'key':key,'q':q,'image_type':'photo','safesearch':'true','page':page,'per_page':size},timeout=25)
+                    r.raise_for_status(); d=r.json()
+                    return [{'title':x.get('tags'),'url':x.get('largeImageURL'),'thumbnail':x.get('webformatURL'),'foreign_landing_url':x.get('pageURL')} for x in d.get('hits',[])],page*size<d.get('totalHits',0)
+                r=requests.get('https://api.unsplash.com/search/photos',params={'query':q,'page':page,'per_page':min(size,30),'content_filter':'high'},headers={'Authorization':'Client-ID '+key},timeout=25)
+                r.raise_for_status(); d=r.json()
+                return [{'title':x.get('alt_description') or x.get('description'),'description':(x.get('user') or {}).get('name'),'url':x['urls']['regular'],'thumbnail':x['urls']['small'],'foreign_landing_url':(x.get('links') or {}).get('html')} for x in d.get('results',[])],page<d.get('total_pages',page)
+            missing=[]
+            for name,env in [('Pexels','PEXELS_API_KEY'),('Pixabay','PIXABAY_API_KEY'),('Unsplash','UNSPLASH_ACCESS_KEY')]:
+                key=get_key(env)
+                if key: providers.append((name,lambda name=name,key=key:stock(name,key)))
+                else: missing.append(name+': pendiente de clave '+env)
+            results=[]; messages=list(missing); more=False
             if not _flickr_key: messages.append('Flickr Commons: pendiente de clave FLICKR_API_KEY')
             if not _serp_key: messages.append('Google, Bing y DuckDuckGo: pendientes de clave SERPAPI_KEY')
             if not _brave_key: messages.append('Brave: pendiente de clave BRAVE_SEARCH_API_KEY')

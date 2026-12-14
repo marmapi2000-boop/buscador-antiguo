@@ -288,7 +288,16 @@ if mode=='Por palabras en Internet':
             def matches(item):
                 fields=[clean(item.get(k)) for k in ('title','url','foreign_landing_url','description','tags')]
                 return all(any(re.search(r'(?<!\w)'+re.escape(term)+r'(?!\w)',field) for field in fields) for term in terms)
-            unique=list({i.get('url') or i.get('thumbnail'):i for i in results if matches(i)}.values())
+            merged={}
+            for item in results:
+                key=item.get('url') or item.get('thumbnail')
+                if not key or not matches(item): continue
+                if key not in merged:
+                    merged[key]=dict(item,sources=[item['source']])
+                elif item['source'] not in merged[key]['sources']:
+                    merged[key]['sources'].append(item['source'])
+            unique=list(merged.values())
+            unique.sort(key=lambda item: ('Google Imágenes' in item['sources'],str(item.get('title') or '')))
             messages.append(f'Coincidencias verificadas en texto y direcciones: {len(unique)}')
             return {'results':unique,'page_count':page+int(more),'messages':messages,'diagnostics':diagnostics}
         try:
@@ -306,6 +315,10 @@ if mode=='Por palabras en Internet':
                 data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''))
             images=data.get('results',[])
             st.caption(f'{q} · Página {page}')
+            outside=sum('Google Imágenes' not in x.get('sources',[x.get('source')]) for x in images)
+            st.caption(f'{len(images)} coincidencias · {outside} sin URL coincidente en los resultados de Google de esta página')
+            if st.checkbox('Mostrar solo resultados sin coincidencia de URL en Google',key='outside_google'):
+                images=[x for x in images if 'Google Imágenes' not in x.get('sources',[x.get('source')])]
             with st.expander('Diagnóstico de proveedores',expanded=False):
                 for msg in data.get('messages',[]): st.write(msg)
             if any('consulta incompleta' in m or 'consulta fallida' in m for m in data.get('messages',[])):
@@ -321,7 +334,7 @@ if mode=='Por palabras en Internet':
                 with cols[i%2]:
                     url=img.get('thumbnail') or img.get('url')
                     if url and not img.get('link_only'): st.image(url)
-                    st.caption((img.get('title') or 'Fotografía')+' · '+img.get('source',''))
+                    st.caption(str(img.get('title') or 'Fotografía')+' · '+', '.join(img.get('sources',[img.get('source','')])))
                     if img.get('foreign_landing_url'): st.link_button('Página original',img['foreign_landing_url'])
             st.caption('Resultados de proveedores disponibles, sujetos a su cobertura y políticas.')
         except Exception as e:

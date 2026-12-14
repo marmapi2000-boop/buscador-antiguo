@@ -197,7 +197,8 @@ if mode=='Por palabras en Internet':
                 d=r.json()
                 if d.get('error'): raise ValueError('Zenfolio RPC error')
                 p=d.get('result') or {}
-                photos=p.get('Photos',[])
+                if 'Photos' not in p: raise ValueError('Formato Zenfolio no reconocido')
+                photos=p['Photos']
                 items=[]
                 for x in photos:
                     if (x.get('AccessDescriptor') or {}).get('AccessType')!='Public' or x.get('IsCensored') or x.get('IsVideo'): continue
@@ -255,6 +256,11 @@ if mode=='Por palabras en Internet':
                         for item in items: item['source']=name
                         results.extend(items)
                         messages.append(f'{name}: {len(items)} resultados')
+                    except requests.exceptions.HTTPError as e:
+                        status=e.response.status_code if e.response is not None else 'desconocido'
+                        messages.append(f'{name}: HTTP {status} (consulta incompleta)')
+                    except requests.exceptions.Timeout:
+                        messages.append(f'{name}: tiempo de espera agotado (consulta incompleta)')
                     except Exception as e: messages.append(f'{name}: consulta fallida ({type(e).__name__})')
             import unicodedata
             def clean(value):
@@ -275,7 +281,10 @@ if mode=='Por palabras en Internet':
                 data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''))
             images=data.get('results',[])
             st.caption(f'{q} · Página {page}')
-            for msg in data.get('messages',[]): st.write(msg)
+            with st.expander('Diagnóstico de proveedores',expanded=False):
+                for msg in data.get('messages',[]): st.write(msg)
+            if any('consulta incompleta' in m or 'consulta fallida' in m for m in data.get('messages',[])):
+                st.warning('Algunas fuentes no respondieron correctamente. La búsqueda es parcial.')
             if not images: st.info('No hay coincidencias exactas en esta página. Si Siguiente está disponible, puedes revisar más resultados.')
             def global_move(n):
                 st.session_state.global_page=max(1,st.session_state.global_page+n)
@@ -291,7 +300,7 @@ if mode=='Por palabras en Internet':
                     if img.get('foreign_landing_url'): st.link_button('Página original',img['foreign_landing_url'])
             st.caption('Resultados de proveedores disponibles, sujetos a su cobertura y políticas.')
         except Exception as e:
-            st.error(f'No se pudo consultar Openverse: {e}')
+            st.error(f'No se pudo completar la búsqueda ({type(e).__name__}).')
     st.stop()
 domain=st.text_input('Dominio o dirección de página','skinography.net')
 st.caption('Admite dominios y direcciones completas. Para una página concreta busca imágenes archivadas bajo su ruta; no incluye automáticamente imágenes alojadas en otras rutas.')

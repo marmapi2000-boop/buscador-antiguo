@@ -1,6 +1,7 @@
 import streamlit as st
 import requests, json, re, concurrent.futures, time
 from urllib.parse import urlparse, unquote
+from datetime import datetime, timedelta
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
 st.title('🔎 Buscador Antiguo 6.2 + frase exacta')
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
@@ -179,33 +180,95 @@ domain=st.text_input('Dominio o dirección de página','skinography.net')
 st.caption('Admite dominios y direcciones completas. Para una página concreta busca imágenes archivadas bajo su ruta; no incluye automáticamente imágenes alojadas en otras rutas.')
 a,b=st.slider('Años',1996,2026,(2016,2024))
 BATCH=500
+ARQUIVO_BATCH=2000
 phrase=st.text_input('Frase exacta (opcional)',placeholder='"sesión de estudio"')
 st.caption('Busca en nombres y rutas de imágenes archivadas; no reconoce texto dentro de la foto ni descripciones de páginas.')
 
 def normalized(value):
     return ' '.join(re.sub(r'[_-]+',' ',unquote(value)).casefold().split())
 
+def query_arquivo(source, domain, start, end):
+    """Split saturated Arquivo.pt queries using inclusive UTC date windows."""
+    endpoint = 'https://arquivo.pt/wayback/cdx'
+    second = timedelta(seconds=1)
+    pending = [(start, end)]
+    out, seen, gaps = [], set(), []
+    unusable = False
+    try:
+        while pending:
+            left, right = pending.pop()
+            low, high = (t.strftime('%Y%m%d%H%M%S') for t in (left, right))
+            params = {
+                'url': domain, 'matchType': 'prefix' if '/' in domain else 'domain',
+                'from': low, 'to': high, 'output': 'json', 'limit': ARQUIVO_BATCH,
+                'filter': ['=status:200', '~mime:image/.*'],
+            }
+            response = requests.get(endpoint, params=params, timeout=60,
+                                    headers={'User-Agent': 'BuscadorAntiguo/6.2'})
+            response.raise_for_status()
+            raw_rows = 0
+            for line in response.text.splitlines():
+                if not line.strip():
+                    continue
+                raw_rows += 1
+                row = json.loads(line)
+                url, stamp = row.get('url') or row.get('original'), row.get('timestamp')
+                if not isinstance(stamp, str) or not re.fullmatch(r'[0-9]{14}', stamp):
+                    unusable = True
+                    continue
+                if not low <= stamp <= high:
+                    # Do not keep splitting if the provider doesn't honor the window.
+                    return out, 'Consulta incompleta: Arquivo.pt devolvió registros fuera del intervalo solicitado'
+                try:
+                    valid_url = isinstance(url, str) and urlparse(url).scheme in ('http', 'https')
+                except ValueError:
+                    valid_url = False
+                if not valid_url:
+                    unusable = True
+                    continue
+                key = (url, stamp)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((source, stamp, url, 'https://arquivo.pt/wayback/'+stamp+'id_/'+url))
+            # The limit counts raw rows, including duplicate or unusable records.
+            if raw_rows >= ARQUIVO_BATCH:
+                if left == right:
+                    gaps.append(low)
+                else:
+                    # Adjacent inclusive windows: no overlap, no missing second.
+                    middle = left + second * ((right - left) // second // 2)
+                    pending.extend(((middle + second, right), (left, middle)))
+            if pending:
+                time.sleep(.6)
+    except Exception as e:
+        return out, f'Consulta incompleta: {type(e).__name__}: {e}'
+    reasons = []
+    if gaps:
+        reasons.append(f'intervalos de un segundo con el límite alcanzado: {len(gaps)} (primero: {gaps[0]} UTC)')
+    if unusable:
+        reasons.append('se omitieron registros con fecha o URL no utilizable')
+    if reasons:
+        return out, 'Consulta incompleta: ' + '; '.join(reasons)
+    return out, 'Fin de resultados devueltos por el proveedor'
+
+
 def query(source,domain,a,b):
-    way=source=='Wayback Machine'
-    endpoint='https://web.archive.org/cdx/search/cdx' if way else 'https://arquivo.pt/wayback/cdx'
-    out=[]; seen=set(); offset=0; resume=None
+    if source!='Wayback Machine':
+        return query_arquivo(source,domain,datetime(a,1,1),datetime(b,12,31,23,59,59))
+    endpoint='https://web.archive.org/cdx/search/cdx'
+    out=[]; seen=set(); resume=None
     try:
         while True:
-            params={'url':domain,'matchType':'prefix' if '/' in domain else 'domain','from':a,'to':b,'output':'json','limit':BATCH,'filter':['statuscode:200','mimetype:image/.*'] if way else ['=status:200','~mime:image/.*']}
-            if way:
-                params['showResumeKey']='true'
-                if resume: params['resumeKey']=resume
-            else: params['offset']=offset
+            params={'url':domain,'matchType':'prefix' if '/' in domain else 'domain','from':a,'to':b,'output':'json','limit':BATCH,'filter':['statuscode:200','mimetype:image/.*']}
+            params['showResumeKey']='true'
+            if resume: params['resumeKey']=resume
             r=requests.get(endpoint,params=params,timeout=60,headers={'User-Agent':'BuscadorAntiguo/6.2'});r.raise_for_status()
             if not r.text.strip(): break
-            if way:
-                data=r.json(); rows=[]; nextkey=None
-                if not data: break
-                for x in data[1:]:
-                    if isinstance(x,list) and len(x)==len(data[0]): rows.append(dict(zip(data[0],x)))
-                    elif isinstance(x,list) and len(x)==1: nextkey=x[0]
-            else:
-                rows=[json.loads(x) for x in r.text.splitlines() if x.strip()]
+            data=r.json(); rows=[]; nextkey=None
+            if not data: break
+            for x in data[1:]:
+                if isinstance(x,list) and len(x)==len(data[0]): rows.append(dict(zip(data[0],x)))
+                elif isinstance(x,list) and len(x)==1: nextkey=x[0]
             if not rows: break
             fresh=0
             for x in rows:
@@ -213,15 +276,11 @@ def query(source,domain,a,b):
                 if not u or not re.fullmatch(r'\d{14}',t) or urlparse(u).scheme not in ('http','https'): continue
                 if (u,t) in seen: continue
                 seen.add((u,t)); fresh+=1
-                out.append((source,t,u,('https://web.archive.org/web/' if way else 'https://arquivo.pt/wayback/')+t+'id_/'+u))
+                out.append((source,t,u,'https://web.archive.org/web/'+t+'id_/'+u))
             if not fresh: return out,'Paginación repetida o sin registros válidos; cobertura no confirmada'
-            if way:
-                if not nextkey: break
-                if nextkey==resume: return out,'Cursor repetido; cobertura no confirmada'
-                resume=nextkey
-            else:
-                if len(rows)<BATCH: break
-                offset+=len(rows)
+            if not nextkey: break
+            if nextkey==resume: return out,'Cursor repetido; cobertura no confirmada'
+            resume=nextkey
             time.sleep(.5)
         return out,'Fin de resultados devueltos por el proveedor'
     except Exception as e: return out,f'Consulta incompleta: {type(e).__name__}: {e}'

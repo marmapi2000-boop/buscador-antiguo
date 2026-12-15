@@ -232,13 +232,15 @@ def image_content_filter(provider, reduced):
 if mode=='Por palabras en Internet':
     words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
     size=st.selectbox('Imágenes por página',[20,40],index=0)
+    broad_results=st.checkbox('Mostrar también resultados aproximados',value=True,
+                              help='Muestra lo que enviaron las fuentes, aunque el texto no contenga todas tus palabras. Las coincidencias textuales salen primero. Para ampliar la consulta en origen, no uses comillas.')
     less_filter=st.checkbox('Menor filtrado de contenido',value=False,help='Puede mostrar contenido sensible. Al pulsar Buscar imágenes se aplica solo a las fuentes que lo permiten.')
     if less_filter:
         st.caption('Se solicita desactivar el filtro opcional de Google, Bing, Brave y Pixabay y reducirlo en Unsplash y Openverse, si están disponibles y seleccionados. Las demás fuentes conservan sus ajustes.')
     dated=st.checkbox('Limitar Google Imágenes por años',value=False)
     years=st.slider('Intervalo de años',1996,2026,(2005,2020)) if dated else None
     if dated: st.caption('Solo Google aplica este intervalo; no equivale a una fecha de captura archivada.')
-    groups={'Buscadores generales':['Google Imágenes','Bing Imágenes','DuckDuckGo Imágenes','Brave Imágenes'],'Archivos históricos':['Internet Archive','Arquivo.pt Images','Library of Congress'],'Colecciones abiertas y arte':['Openverse','Wikimedia Commons','Art Institute of Chicago','Cleveland Museum of Art'],'Comunidades fotográficas':['Flickr Commons','Zenfolio API'],'Bancos de fotografías':['Pexels','Pixabay','Unsplash']}
+    groups={'Buscadores generales':['Google Imágenes','Bing Imágenes','DuckDuckGo Imágenes','Brave Imágenes'],'Archivos históricos':['Internet Archive','Arquivo.pt Images','Páginas archivadas de Arquivo.pt','Library of Congress'],'Colecciones abiertas y arte':['Openverse','Wikimedia Commons','Art Institute of Chicago','Cleveland Museum of Art'],'Comunidades fotográficas':['Flickr Commons','Zenfolio API'],'Bancos de fotografías':['Pexels','Pixabay','Unsplash']}
     photo_sites={'Zenfolio':'zenfolio.com','500px':'500px.com','SmugMug':'smugmug.com','Photo.net':'photo.net','1x':'1x.com','Fotocommunity':'fotocommunity.com','YouPic':'youpic.com','Behance':'behance.net','DeviantArt':'deviantart.com','Flickr':'flickr.com'}
     site=st.selectbox('Comunidad fotográfica (búsqueda pública por dominio)',['Todas las fuentes']+list(photo_sites))
     if site!='Todas las fuentes':
@@ -299,7 +301,9 @@ if mode=='Por palabras en Internet':
                 items=[]
                 for x in d.get('images_results',[]):
                     url=x.get('original') or x.get('image') or x.get('thumbnail')
-                    if url: items.append({'url':url,'thumbnail':x.get('thumbnail'),'title':x.get('title'),'foreign_landing_url':x.get('link') or x.get('source_url')})
+                    landing=(x.get('source') or x.get('source_url')) if engine=='bing_images' else (x.get('link') or x.get('source_url'))
+                    if not isinstance(landing,str) or not landing.startswith(('https://','http://')): landing=None
+                    if url: items.append({'url':url,'thumbnail':x.get('thumbnail'),'title':x.get('title'),'foreign_landing_url':landing})
                 return items,engine=='google_images' and bool(d.get('serpapi_pagination',{}).get('next'))
             def brave():
                 if page>1: return [],False
@@ -327,6 +331,29 @@ if mode=='Por palabras en Internet':
                     url=x.get('imgLinkToArchive') or x.get('imgLinkToOriginal')
                     if url: items.append({'title':x.get('pageTitle') or x.get('imgAlt'),'url':url,'foreign_landing_url':x.get('pageLinkToArchive')})
                 return items,len(items)>=size
+            def arquivo_pages():
+                # Official public full-text service; results are links to saved pages, not image files.
+                offset=(page-1)*size
+                r=requests.get('https://arquivo.pt/textsearch',params={
+                    'q':q,'maxItems':size,'offset':offset,
+                    'fields':'title,originalURL,linkToArchive,tstamp,mimeType',
+                },timeout=(5,12))
+                r.raise_for_status()
+                payload=r.json()
+                if payload.get('error'): raise ValueError('Arquivo.pt no completó la búsqueda')
+                records=[]
+                for x in payload.get('response_items') or []:
+                    if not isinstance(x,dict): continue
+                    replay=x.get('linkToArchive')
+                    stamp=x.get('tstamp','')
+                    if not isinstance(replay,str) or not replay.startswith(('https://arquivo.pt/wayback/','https://arquivo.pt/noFrame/replay/')):
+                        continue
+                    records.append({'title':x.get('title') or 'Página archivada','url':replay,
+                                    'foreign_landing_url':replay,'original_url':x.get('originalURL'),
+                                    'archive_stamp':stamp if isinstance(stamp,str) and re.fullmatch(r'[0-9]{14}',stamp) else '',
+                                    'archive_page':True})
+                return records,bool(payload.get('next_page'))
+
             def art_institute():
                 r=requests.get('https://api.artic.edu/api/v1/artworks/search',params={'q':q,'page':page,'limit':size,'fields':'id,title,image_id,artist_display,is_public_domain'},timeout=25)
                 r.raise_for_status()
@@ -376,7 +403,7 @@ if mode=='Por palabras en Internet':
                     if url:
                         items.append({'title':x.get('title'),'description':x.get('creation_date'),'tags':str(x.get('creators') or []),'url':url,'foreign_landing_url':x.get('url')})
                 return items,len(d.get('data',[]))==size
-            providers=[('Cleveland Museum of Art',cleveland),('Zenfolio API',zenfolio),('Art Institute of Chicago',art_institute),('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
+            providers=[('Cleveland Museum of Art',cleveland),('Zenfolio API',zenfolio),('Art Institute of Chicago',art_institute),('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images),('Páginas archivadas de Arquivo.pt',arquivo_pages)]
             if _serp_key:
                 for name,engine in [('Google Imágenes','google_images'),('Bing Imágenes','bing_images'),('DuckDuckGo Imágenes','duckduckgo_images')]:
                     providers.append((name,lambda engine=engine:serp(engine)))
@@ -454,20 +481,34 @@ if mode=='Por palabras en Internet':
             rest=re.sub(r'["“][^"”]+["”]',' ',q)
             terms=[clean(x) for x in phrases]+clean(rest).split()
             terms=[x for x in terms if x]
+            text_patterns=[re.compile(r'(?<!\w)'+re.escape(term)+r'(?!\w)') for term in terms]
             def matches(item):
-                fields=[clean(item.get(k)) for k in ('title','url','foreign_landing_url','description','tags')]
-                return all(any(re.search(r'(?<!\w)'+re.escape(term)+r'(?!\w)',field) for field in fields) for term in terms)
+                fields=[clean(item.get(k)) for k in ('title','description','tags')]
+                for key in ('url','foreign_landing_url','original_url'):
+                    raw=item.get(key)
+                    if isinstance(raw,str):
+                        try: fields.append(clean(urlparse(raw).path))
+                        except ValueError: pass
+                return all(any(pattern.search(field) for field in fields) for pattern in text_patterns)
             merged={}
             for item in results:
-                key=item.get('url') or item.get('thumbnail')
-                if not key or not matches(item): continue
+                address=item.get('url') or item.get('thumbnail')
+                if not isinstance(address,str) or not address.startswith(('https://','http://')):
+                    continue
+                key=(bool(item.get('archive_page')),address)
+                exact=matches(item)
                 if key not in merged:
-                    merged[key]=dict(item,sources=[item['source']])
-                elif item['source'] not in merged[key]['sources']:
-                    merged[key]['sources'].append(item['source'])
+                    merged[key]=dict(item,sources=[item['source']],text_match=exact)
+                else:
+                    existing=merged[key]
+                    if item['source'] not in existing['sources']:
+                        existing['sources'].append(item['source'])
+                    if exact and not existing['text_match']:
+                        # Keep the more informative matching title while preserving source attribution.
+                        merged[key]=dict(item,sources=existing['sources'],text_match=True)
             unique=list(merged.values())
-            unique.sort(key=lambda item: ('Google Imágenes' in item['sources'],str(item.get('title') or '')))
-            messages.append(f'Coincidencias verificadas en texto y direcciones: {len(unique)}')
+            unique.sort(key=lambda item: (not item['text_match'],'Google Imágenes' in item['sources'],str(item.get('title') or '')))
+            messages.append(f'{len(unique)} resultados distintos · {sum(x["text_match"] for x in unique)} con coincidencia textual')
             return {'results':unique,'page_count':page+int(more),'messages':messages,'diagnostics':diagnostics}
         try:
             if test_now:
@@ -482,17 +523,33 @@ if mode=='Por palabras en Internet':
                 st.stop()
             with st.spinner('Buscando fotografías…'):
                 data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''),years=years,reduced=applied_filter)
-            images=data.get('results',[])
+            returned=data.get('results',[])
+            shown=returned if broad_results else [x for x in returned if x.get('text_match')]
+            archive_pages=[x for x in shown if x.get('archive_page')]
+            images=[x for x in shown if not x.get('archive_page')]
             st.caption(f'{q} · Página {page} · '+('Menor filtrado solicitado' if applied_filter else 'Filtrado habitual'))
-            outside=sum('Google Imágenes' not in x.get('sources',[x.get('source')]) for x in images)
-            st.caption(f'{len(images)} coincidencias · {outside} sin URL coincidente en los resultados de Google de esta página')
-            if st.checkbox('Mostrar solo resultados sin coincidencia de URL en Google',key='outside_google'):
-                images=[x for x in images if 'Google Imágenes' not in x.get('sources',[x.get('source')])]
+            google_responded=any(x.get('Proveedor')=='Google Imágenes' and x.get('Estado') in ('Respuesta válida','Sin resultados') for x in data.get('diagnostics',[]))
+            if google_responded:
+                if st.checkbox('Mostrar solo resultados sin coincidencia de URL en Google',key='outside_google'):
+                    images=[x for x in images if 'Google Imágenes' not in x.get('sources',[])]
+            st.caption(f'Resultados de imágenes: {len(images)} · Páginas archivadas: {len(archive_pages)}')
             with st.expander('Diagnóstico de proveedores',expanded=False):
                 for msg in data.get('messages',[]): st.write(msg)
             if any('consulta incompleta' in m or 'consulta fallida' in m for m in data.get('messages',[])):
                 st.warning('Algunas fuentes no respondieron correctamente. La búsqueda es parcial.')
-            if not images: st.info('No hay coincidencias exactas en esta página. Si Siguiente está disponible, puedes revisar más resultados.')
+            if not images and not archive_pages:
+                if returned and not broad_results:
+                    st.info('Hay resultados aproximados. Activa «Mostrar también resultados aproximados» para verlos.')
+                else:
+                    st.info('No hay resultados que mostrar en esta página. Si «Siguiente» está disponible, puedes revisar otra página.')
+            if archive_pages:
+                with st.expander(f'Páginas archivadas ({len(archive_pages)})'):
+                    st.caption('Son copias públicas que puedes abrir; no se cuentan como fotos. No se ha comprobado si la página original sigue en línea.')
+                    for i,item in enumerate(archive_pages,1):
+                        stamp=item.get('archive_stamp','')
+                        date=f' · {stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}' if stamp else ''
+                        st.text(str(item.get('title') or 'Página archivada')[:180]+date)
+                        st.link_button(f'Abrir copia archivada · {i}',item['foreign_landing_url'])
             def global_move(n):
                 st.session_state.global_page=max(1,st.session_state.global_page+n)
             left,right=st.columns(2)
@@ -504,7 +561,8 @@ if mode=='Por palabras en Internet':
                     url=img.get('thumbnail') or img.get('url')
                     if url and not img.get('link_only'): st.image(url)
                     st.caption(str(img.get('title') or 'Fotografía')+' · '+', '.join(img.get('sources',[img.get('source','')])))
-                    if img.get('foreign_landing_url'): st.link_button('Página original',img['foreign_landing_url'])
+                    if not img.get('text_match'): st.caption('Resultado aproximado')
+                    if img.get('foreign_landing_url'): st.link_button(f'Página original · {i+1}',img['foreign_landing_url'])
             st.caption('Resultados de proveedores disponibles, sujetos a su cobertura y políticas.')
         except Exception as e:
             st.error(f'No se pudo completar la búsqueda ({type(e).__name__}).')

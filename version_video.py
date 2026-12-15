@@ -15,10 +15,22 @@ def free_video():
     st.caption('Hugging Face procesa la foto. Usa una imagen propia o autorizada y evita fotos sensibles.')
     st.info('La GPU gratuita es compartida y tiene cola y un límite diario. Si te pide iniciar sesión, basta con una cuenta gratuita.')
     st.markdown('En **Input Image**, sube la foto. En **Prompt**, describe el movimiento. Empieza con un clip corto y pulsa **Generate Video**. Descárgalo desde el reproductor.')
-    st.link_button('Abrir Wan 2.2 en pantalla completa', WAN_SPACE)
-    if st.toggle('Mostrar el generador aquí', key='free_video_embed'):
-        components.iframe(WAN_EMBED, height=800, scrolling=True)
-        st.caption('Si el generador no carga o pide iniciar sesión, ábrelo en pantalla completa.')
+    # Gradio is on another origin, so Streamlit cannot make its iframe contents
+    # responsive. Give phones the full viewport instead of nesting the form.
+    st.markdown("""
+        <style>
+        @media (max-width: 930px), (hover: none) and (pointer: coarse) {
+            .st-key-wan_desktop_embed { display: none !important; }
+        }
+        </style>
+    """, unsafe_allow_html=True)
+    st.link_button('Abrir generador a pantalla completa', WAN_EMBED, type='primary',
+                   use_container_width=True)
+    st.caption('Se abre en otra pestaña. En el móvil, puedes subir la foto y descargar el MP4 desde allí.')
+    st.markdown(f'[Abrir en Hugging Face si necesitas iniciar sesión]({WAN_SPACE})')
+    with st.container(key='wan_desktop_embed'):
+        if st.toggle('Mostrar el generador aquí (ordenador)', key='free_video_embed'):
+            components.iframe(WAN_EMBED, height=800, scrolling=True)
 
 
 st.title('🎬 Buscador Antiguo 8.0 experimental')

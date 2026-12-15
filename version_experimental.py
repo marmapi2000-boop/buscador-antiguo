@@ -361,11 +361,35 @@ def archive_get(endpoint, **kwargs):
             response=requests.get(endpoint,**kwargs)
             response.raise_for_status()
             return response
+        except requests.exceptions.HTTPError as e:
+            if attempt==2 or e.response is None or e.response.status_code not in (502,503,504): raise
+            delay=e.response.headers.get('Retry-After','')
+            if delay:
+                if not delay.isdigit() or int(delay)>30: raise
+                time.sleep(max(2**(attempt+1),int(delay)))
+            else: time.sleep(2**(attempt+1))
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
             if attempt==2: raise
             time.sleep(2**attempt)
 
 def query(source,domain,a,b):
+    if source!='Wayback Machine':
+        return query_interval(source,domain,a,b)
+    combined=[]; completed=[]; failed=[]
+    for year in range(a,b+1):
+        rows,status=query_interval(source,domain,year,year)
+        combined.extend(rows)
+        if status.startswith('Fin de resultados'):
+            completed.append(str(year))
+        else:
+            failed.append(str(year)+': '+status)
+            if 'HTTP 429' in status or 'HTTP 403' in status or 'HTTP 503' in status:
+                if year<b: failed.append(f'{year+1}–{b}: no consultados por error del servidor')
+                break
+        time.sleep(1)
+    return list(dict.fromkeys(combined)), 'Años completados: '+(', '.join(completed) or 'ninguno')+(' | Incompletos: '+'; '.join(failed) if failed else '')
+
+def query_interval(source,domain,a,b):
     way=source=='Wayback Machine'
     endpoint='https://web.archive.org/cdx/search/cdx' if way else 'https://arquivo.pt/wayback/cdx'
     out=[]; seen=set(); offset=0; resume=None

@@ -7,6 +7,8 @@ from PIL import Image, ImageOps
 
 WAN_SPACE = 'https://huggingface.co/spaces/zerogpu-aoti/wan2-2-fp8da-aoti-faster'
 WAN_EMBED = 'https://zerogpu-aoti-wan2-2-fp8da-aoti-faster.hf.space/'
+SCENE_SPACE = 'https://huggingface.co/spaces/black-forest-labs/FLUX.1-Kontext-Dev'
+SCENE_EDITOR = 'https://black-forest-labs-flux-1-kontext-dev.hf.space/'
 
 
 def free_video():
@@ -33,8 +35,25 @@ def free_video():
             components.iframe(WAN_EMBED, height=800, scrolling=True)
 
 
+def free_scene():
+    st.subheader('Crea una escena nueva a partir de una foto')
+    st.write('Sube una foto de referencia y describe la escena que quieres. FLUX.1 Kontext genera una imagen nueva e intenta mantener los rasgos del rostro, aunque puede cambiarlos.')
+    st.link_button('Abrir editor de escenas a pantalla completa', SCENE_EDITOR, type='primary',
+                   use_container_width=True)
+    st.markdown('1. Sube la foto en **Upload the image for editing**.\n'
+                '2. Escribe la escena y pulsa **Run**.\n'
+                '3. Descarga la imagen. Si quieres animarla, súbela después en **IA generativa gratis**.')
+    st.caption('Ejemplo para copiar y adaptar:')
+    st.code('Coloca a la persona de la foto en una calle de Tokio bajo la lluvia, con luces de neón. Conserva sus rasgos y la textura natural de la piel.', language=None)
+    st.caption('Hugging Face y Black Forest Labs procesan la foto. Usa tu propia imagen o una autorizada. El servicio es gratuito con cupo y mantiene sus protecciones.')
+    st.markdown(f'[Abrir en Hugging Face si necesitas iniciar sesión]({SCENE_SPACE})')
+
+
 st.title('🎬 Buscador Antiguo 8.0 experimental')
-mode = st.radio('Herramienta', ['IA generativa gratis', 'Animación GIF gratis (sin IA)'])
+mode = st.radio('Herramienta', ['IA generativa gratis', 'Crear escena con una foto', 'Animación GIF gratis (sin IA)'])
+if mode == 'Crear escena con una foto':
+    free_scene()
+    st.stop()
 if mode == 'IA generativa gratis':
     free_video()
     st.stop()

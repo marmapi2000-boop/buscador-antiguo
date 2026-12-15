@@ -400,7 +400,7 @@ def query_interval(source,domain,a,b):
                 params['showResumeKey']='true'
                 if resume: params['resumeKey']=resume
             else: params['offset']=offset
-            r=archive_get(endpoint,params=params,timeout=60,headers={'User-Agent':'BuscadorAntiguo/7.0'})
+            r=archive_get(endpoint,params=params,timeout=(8,25),headers={'User-Agent':'BuscadorAntiguo/7.0'})
             if not r.text.strip(): break
             if way:
                 data=r.json(); rows=[]; nextkey=None
@@ -503,11 +503,36 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     if '/' in d: st.info('Búsqueda por ruta de URL archivada; las imágenes guardadas fuera de esta ruta pueden no aparecer.')
     remember(d)
     st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
-    with st.spinner('Recorriendo los índices por lotes… puede tardar varios minutos'):
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            futures={pool.submit(query,s,d,a,b):s for s in ['Wayback Machine','Arquivo.pt']}
-            for f in concurrent.futures.as_completed(futures):
-                rows,msg=f.result();st.session_state.rows.extend(rows);st.session_state.errors.append(f'{futures[f]}: {len(rows)} registros · {msg}')
+    progress=st.progress(0,text='Iniciando búsqueda exhaustiva…')
+    live=st.empty()
+    total=b-a+2
+    done=0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        arquivo=pool.submit(query_interval,'Arquivo.pt',d,a,b)
+        for year in range(a,b+1):
+            live.info(f'Wayback Machine: consultando {year} · {len(st.session_state.rows)} registros recuperados')
+            rows,msg=query_interval('Wayback Machine',d,year,year)
+            st.session_state.rows.extend(rows)
+            st.session_state.errors.append(f'Wayback {year}: {len(rows)} registros · {msg}')
+            done+=1
+            if arquivo is not None and arquivo.done():
+                ar,am=arquivo.result()
+                st.session_state.rows.extend(ar)
+                st.session_state.errors.append(f'Arquivo.pt: {len(ar)} registros · {am}')
+                arquivo=None
+                done+=1
+            progress.progress(done/total,text=f'{done}/{total} consultas terminadas · {len(st.session_state.rows)} registros')
+            if any(code in msg for code in ('HTTP 429','HTTP 403','HTTP 503')):
+                if year<b: st.session_state.errors.append(f'Consulta incompleta: Wayback {year+1}–{b} no consultados por error del servidor')
+                break
+        if arquivo is not None:
+            live.info('Esperando respuesta de Arquivo.pt…')
+            ar,am=arquivo.result()
+            st.session_state.rows.extend(ar)
+            st.session_state.errors.append(f'Arquivo.pt: {len(ar)} registros · {am}')
+            done+=1
+        progress.progress(done/total,text=f'{done}/{total} consultas terminadas · {len(st.session_state.rows)} registros')
+        live.info('Búsqueda finalizada' if done==total else 'Búsqueda parcial: consulta el diagnóstico')
     if explore:
         with st.spinner('Explorando páginas y galerías públicas archivadas…'):
             extra,msg=explore_archived(d,a,b)

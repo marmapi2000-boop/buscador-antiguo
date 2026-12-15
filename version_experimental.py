@@ -84,9 +84,23 @@ if mode=='Por imagen':
                 link=item.get('link')
                 if link and urlparse(link).scheme in ('http','https'): st.link_button('Página de origen',link)
     st.stop()
+def image_content_filter(provider, reduced):
+    # Only use levels exposed by the providers' image APIs.
+    if provider=='google_images': return {'safe':'off' if reduced else 'active'}
+    if provider=='bing_images': return {'safeSearch':'off'} if reduced else {}
+    if provider=='Brave Imágenes': return {'safesearch':'off'} if reduced else {}
+    if provider=='Pixabay': return {'safesearch':'false' if reduced else 'true'}
+    if provider=='Unsplash': return {'content_filter':'low' if reduced else 'high'}
+    if provider=='Openverse': return {'mature':'true'} if reduced else {}
+    return {}
+
+
 if mode=='Por palabras en Internet':
     words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
     size=st.selectbox('Imágenes por página',[20,40],index=0)
+    less_filter=st.checkbox('Menor filtrado de contenido',value=False,help='Puede mostrar contenido sensible. Al pulsar Buscar imágenes se aplica solo a las fuentes que lo permiten.')
+    if less_filter:
+        st.caption('Se solicita desactivar el filtro opcional de Google, Bing, Brave y Pixabay y reducirlo en Unsplash y Openverse, si están disponibles y seleccionados. Las demás fuentes conservan sus ajustes.')
     dated=st.checkbox('Limitar Google Imágenes por años',value=False)
     years=st.slider('Intervalo de años',1996,2026,(2005,2020)) if dated else None
     if dated: st.caption('Solo Google aplica este intervalo; no equivale a una fecha de captura archivada.')
@@ -103,11 +117,15 @@ if mode=='Por palabras en Internet':
     if st.button('Buscar imágenes',type='primary') and words.strip():
         remember(words.strip())
         st.session_state.global_query=words.strip()
+        st.session_state.global_less_filter=less_filter
         st.session_state.global_page=1
     test_now=st.button('Probar todas las API',help='Consulta de prueba: landscape. Puede consumir créditos de las API configuradas.')
     if test_now or st.session_state.get('global_query'):
         q='landscape' if test_now else st.session_state.global_query
         page=1 if test_now else st.session_state.global_page
+        applied_filter=False if test_now else st.session_state.get('global_less_filter',False)
+        if not test_now and less_filter!=applied_filter:
+            st.caption('Pulsa «Buscar imágenes» para aplicar el cambio de filtrado.')
         import os
         def get_key(name):
             try: return os.environ.get(name) or st.secrets.get(name,'')
@@ -116,9 +134,9 @@ if mode=='Por palabras en Internet':
         brave_key=get_key('BRAVE_SEARCH_API_KEY')
         flickr_key=get_key('FLICKR_API_KEY')
         @st.cache_data(ttl=600,show_spinner=False)
-        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain,probe=False,years=None):
+        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain,probe=False,years=None,reduced=False):
             def openverse():
-                r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=25)
+                r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page,**image_content_filter('Openverse',reduced)},timeout=25)
                 r.raise_for_status()
                 d=r.json()
                 return d.get('results',[]),page<d.get('page_count',page)
@@ -135,8 +153,9 @@ if mode=='Por palabras en Internet':
                 return items,'continue' in d
             def serp(engine):
                 params={'engine':engine,'q':q+(' site:'+site_domain if site_domain else ''),'api_key':_serp_key}
-                if engine=='google_images': params.update({'ijn':page-1,'safe':'active'})
+                if engine=='google_images': params['ijn']=page-1
                 elif page>1: return [],False
+                params.update(image_content_filter(engine,reduced))
                 if engine=='google_images' and years:
                     params.update({'start_date':str(years[0])+'0101','end_date':str(years[1])+'1231'})
                 r=requests.get('https://serpapi.com/search.json',params=params,timeout=35)
@@ -150,7 +169,7 @@ if mode=='Por palabras en Internet':
                 return items,engine=='google_images' and bool(d.get('serpapi_pagination',{}).get('next'))
             def brave():
                 if page>1: return [],False
-                r=requests.get('https://api.search.brave.com/res/v1/images/search',params={'q':q,'country':'ALL','count':200,'spellcheck':'false'},headers={'X-Subscription-Token':_brave_key},timeout=30)
+                r=requests.get('https://api.search.brave.com/res/v1/images/search',params={'q':q,'country':'ALL','count':200,'spellcheck':'false',**image_content_filter('Brave Imágenes',reduced)},headers={'X-Subscription-Token':_brave_key},timeout=30)
                 r.raise_for_status()
                 return [{'title':x.get('title'),'url':(x.get('properties') or {}).get('url'),'thumbnail':(x.get('thumbnail') or {}).get('src'),'foreign_landing_url':x.get('url')} for x in r.json().get('results',[])],False
             def internet_archive():
@@ -247,10 +266,10 @@ if mode=='Por palabras en Internet':
                     r.raise_for_status(); d=r.json()
                     return [{'title':x.get('alt') or 'Fotografía','description':x.get('photographer'),'url':x['src']['large'],'thumbnail':x['src']['medium'],'foreign_landing_url':x.get('url')} for x in d.get('photos',[])],bool(d.get('next_page'))
                 if name=='Pixabay':
-                    r=requests.get('https://pixabay.com/api/',params={'key':key,'q':q,'image_type':'photo','safesearch':'true','page':page,'per_page':size},timeout=25)
+                    r=requests.get('https://pixabay.com/api/',params={'key':key,'q':q,'image_type':'photo','page':page,'per_page':size,**image_content_filter(name,reduced)},timeout=25)
                     r.raise_for_status(); d=r.json()
                     return [{'title':x.get('tags'),'url':x.get('largeImageURL'),'thumbnail':x.get('webformatURL'),'foreign_landing_url':x.get('pageURL')} for x in d.get('hits',[])],page*size<d.get('totalHits',0)
-                r=requests.get('https://api.unsplash.com/search/photos',params={'query':q,'page':page,'per_page':min(size,30),'content_filter':'high'},headers={'Authorization':'Client-ID '+key},timeout=25)
+                r=requests.get('https://api.unsplash.com/search/photos',params={'query':q,'page':page,'per_page':min(size,30),**image_content_filter(name,reduced)},headers={'Authorization':'Client-ID '+key},timeout=25)
                 r.raise_for_status(); d=r.json()
                 return [{'title':x.get('alt_description') or x.get('description'),'description':(x.get('user') or {}).get('name'),'url':x['urls']['regular'],'thumbnail':x['urls']['small'],'foreign_landing_url':(x.get('links') or {}).get('html')} for x in d.get('results',[])],page<d.get('total_pages',page)
             missing=[]
@@ -328,9 +347,9 @@ if mode=='Por palabras en Internet':
                 st.caption('Una respuesta válida no garantiza cobertura completa. Los resultados se cuentan antes del filtro textual.')
                 st.stop()
             with st.spinner('Buscando fotografías…'):
-                data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''),years=years)
+                data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''),years=years,reduced=applied_filter)
             images=data.get('results',[])
-            st.caption(f'{q} · Página {page}')
+            st.caption(f'{q} · Página {page} · '+('Menor filtrado solicitado' if applied_filter else 'Filtrado habitual'))
             outside=sum('Google Imágenes' not in x.get('sources',[x.get('source')]) for x in images)
             st.caption(f'{len(images)} coincidencias · {outside} sin URL coincidente en los resultados de Google de esta página')
             if st.checkbox('Mostrar solo resultados sin coincidencia de URL en Google',key='outside_google'):

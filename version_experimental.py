@@ -1,6 +1,6 @@
 import streamlit as st
 import requests, json, re, concurrent.futures, time
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse, unquote, quote
 from datetime import datetime, timedelta
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
 st.title('🔎 Buscador Antiguo 7.0 experimental')
@@ -363,12 +363,22 @@ BATCH=500
 ARQUIVO_BATCH=2000
 maximum=st.checkbox('Máxima cobertura',value=False)
 if maximum:
-    st.caption('Busca en el dominio completo y sus subdominios. No filtra por frase ni agrupa capturas; también busca referencias de imágenes en galerías archivadas. Puede tardar más.')
+    st.caption('Busca en el dominio completo y sus subdominios, sin filtrar por frase ni agrupar capturas. Puedes añadir galerías archivadas cuando necesites ampliar la búsqueda.')
 phrase=st.text_input('Frase exacta (opcional)',disabled=maximum,placeholder='"sesión de estudio"')
 st.caption('Busca en nombres y rutas de imágenes archivadas; no reconoce texto dentro de la foto ni descripciones de páginas.')
 
 def normalized(value):
     return ' '.join(re.sub(r'[_-]+',' ',unquote(value)).casefold().split())
+
+def archive_phrase(phrase):
+    term=normalized(phrase.strip().strip('"“”').strip())
+    return re.compile(r'(?<!\w)'+re.escape(term)+r'(?!\w)') if term else None
+
+
+def archive_phrase_matches(pattern, row):
+    parsed=urlparse(row[2])
+    return pattern.search(normalized(parsed.path+' '+parsed.query))
+
 
 def archive_get(endpoint, **kwargs):
     for attempt in range(3):
@@ -493,32 +503,36 @@ def query_interval(source,domain,a,b):
 
 def archive_search(target, first, last, report):
     sources = ('Wayback Machine', 'Arquivo.pt')
-    stopped, coverage, rows, messages = set(), {source: {} for source in sources}, [], []
+    coverage = {source: {} for source in sources}
+    rows, messages, done = [], [], 0
     total = (last-first+1)*len(sources)
-    done = 0
+
+    def fetch_year(source, year):
+        if year > first:
+            time.sleep(.6)  # Keep requests paced separately for each archive.
+        return query_interval(source,target,year,year)
+
+    report(done,total,f'Consultando {first} en ambos archivos',[])
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for year in range(first,last+1):
-            report(done,total,f'Consultando {year} · {len(rows)} registros recuperados')
-            futures = {}
-            for source in sources:
-                if source in stopped:
-                    coverage[source][year] = 'sin consultar'
-                else:
-                    futures[pool.submit(query_interval,source,target,year,year)] = source
-            if not futures:
-                continue
-            for future in concurrent.futures.as_completed(futures):
-                source = futures[future]
+        pending = {pool.submit(fetch_year,source,first): (source,first) for source in sources}
+        while pending:
+            ready,_ = concurrent.futures.wait(pending,return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in ready:
+                source,year = pending.pop(future)
                 batch,status = future.result()
                 rows.extend(batch)
                 done += 1
                 coverage[source][year] = 'completado' if status.startswith('Fin de resultados') else 'incompleto'
                 messages.append(f'{source} {year}: {len(batch)} registros · {status}')
                 if any(code in status for code in ('HTTP 429','HTTP 403','HTTP 503')):
-                    stopped.add(source)
-                report(done,total,f'{done}/{total} consultas terminadas · {len(rows)} registros')
-            if year<last and len(stopped)<len(sources):
-                time.sleep(.6)
+                    coverage[source].update((skipped,'sin consultar') for skipped in range(year+1,last+1))
+                elif year<last:
+                    pending[pool.submit(fetch_year,source,year+1)] = (source,year+1)
+                waiting = ', '.join(f'{name} {y}' for name,y in sorted(pending.values()))
+                message = f'{done}/{total} consultas terminadas · {len(rows)} registros'
+                if waiting:
+                    message += ' · Pendiente: '+waiting
+                report(done,total,message,batch)
     return rows, messages, coverage
 
 
@@ -536,7 +550,7 @@ def in_gallery_scope(host, scope, include_subdomains):
     return host.removeprefix('www.') == root or (include_subdomains and host.endswith('.'+root))
 
 
-explore=maximum or st.checkbox('Explorar galerías enlazadas (experimental)',value=False)
+explore=st.checkbox('Buscar también en galerías archivadas (más lento)',value=False)
 def explore_archived(target,a,b,include_subdomains=False,scope_host=None):
     from html.parser import HTMLParser
     from urllib.parse import urljoin
@@ -642,8 +656,22 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     st.session_state.clear_result_mode=maximum
     st.session_state.page=1
     progress=st.progress(0,text='Iniciando búsqueda de archivos…')
-    def report(done,total,message):
+    first_links=st.empty()
+    preview={}
+    text_match=None if maximum else archive_phrase(phrase)
+    def report(done,total,message,batch):
         progress.progress(done/total,text=message)
+        before=len(preview)
+        for row in batch:
+            if len(preview)>=8: break
+            if text_match and not archive_phrase_matches(text_match,row): continue
+            preview.setdefault(row[3],row)
+        if len(preview)>before:
+            links=[]
+            for source,stamp,_,replay in preview.values():
+                safe_replay=quote(replay,safe=':/?&=.%+_-~;@,')
+                links.append(f'- [{source} · {stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}]({safe_replay})')
+            first_links.markdown('**Primeras capturas disponibles mientras continúa la búsqueda**\n\n'+'\n'.join(links))
     rows,messages,coverage=archive_search(target,a,b,report)
     if explore:
         blocked=any(msg.startswith('Wayback Machine ') and any(code in msg for code in ('HTTP 429','HTTP 403','HTTP 503')) for msg in messages)
@@ -658,6 +686,7 @@ if st.button('Buscar fotografías archivadas',type='primary'):
     st.session_state.rows=rows
     st.session_state.errors=messages
     st.session_state.archive_coverage=list(coverage_summary(coverage))
+    first_links.empty()
 if 'archive_incomplete' in st.session_state:
     if st.session_state.archive_incomplete:
         st.warning('Búsqueda parcial: revisa la cobertura abajo. Se conservan los resultados recuperados.')
@@ -670,21 +699,20 @@ for msg in st.session_state.get('errors',[]):
     else: st.write(msg)
 if 'rows' in st.session_state:
     rows=list(dict.fromkeys(st.session_state.rows))
-    term=normalized(phrase.strip().strip('\"“”').strip())
     result_maximum=st.session_state.get('clear_result_mode',False)
-    if term and not result_maximum:
-        pattern=r'(?<!\w)'+re.escape(term)+r'(?!\w)'
-        rows=[r for r in rows if re.search(pattern,normalized(urlparse(r[2]).path+' '+urlparse(r[2]).query))]
+    text_match=None if result_maximum else archive_phrase(phrase)
+    if text_match:
+        rows=[row for row in rows if archive_phrase_matches(text_match,row)]
     if not result_maximum and st.checkbox('Agrupar capturas de la misma URL',value=False):
         rows=list({r[2]:r for r in rows}.values())
-    verify=st.checkbox('Verificar las imágenes de esta página' if result_maximum else 'Verificar imágenes de la página y recuperar otras capturas',value=True,key='archive_verify_max' if result_maximum else 'archive_verify_standard')
+    verify=st.checkbox('Verificar archivos de esta página (más lento)',value=False,key='archive_verify_max' if result_maximum else 'archive_verify_standard')
     st.subheader(f'{len(rows)} registros (verificación por página)')
     if not rows:
         if any('Consulta incompleta' in m or 'cobertura no confirmada' in m for m in st.session_state.get('errors',[])):
             st.warning('No se puede confirmar la ausencia de fotografías: al menos un índice no completó la consulta.')
         else: st.info('Los índices consultados no devolvieron registros coincidentes.')
         st.stop()
-    size=st.selectbox('Registros por página',[20,40,80,160],index=1)
+    size=st.selectbox('Registros por página',[20,40,80,160],index=0)
     pages=(len(rows)+size-1)//size
     if st.session_state.get('page',1)>pages: st.session_state.page=pages
     def move(n): st.session_state.page=max(1,min(pages,st.session_state.page+n))
@@ -709,12 +737,16 @@ if 'rows' in st.session_state:
             return bytes(data)
         except Exception: return None
     batch=rows[start:start+size]
+    alternatives={}
+    if verify and not result_maximum:
+        for record in rows:
+            alternatives.setdefault(record[2],[]).append(record[3])
     def recover(r):
         data=verified(r[3])
         if data or result_maximum: return data
-        for other in rows:
-            if other[2]==r[2] and other[3]!=r[3]:
-                data=verified(other[3])
+        for replay in alternatives.get(r[2],[]):
+            if replay!=r[3]:
+                data=verified(replay)
                 if data: return data
         return None
     if verify:
@@ -735,7 +767,7 @@ if 'rows' in st.session_state:
         if displayed%2==0: cols=st.columns(2)
         with cols[displayed%2]:
             if data: st.image(data)
-            elif not verify and not result_maximum: st.image(r[3])
+            elif not verify: st.image(r[3])
             if result_maximum:
                 st.caption('Imagen legible en esta captura' if data else 'Referencia: no se pudo abrir la imagen' if verify else 'Referencia: imagen aún no verificada')
             favorite(r[3],r[2],f'fav-{start+i}')

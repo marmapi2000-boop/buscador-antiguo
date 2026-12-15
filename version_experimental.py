@@ -73,7 +73,10 @@ def indexed_file_search(words,selected,start,_key):
     payload=response.json()
     if payload.get('error'):
         raise ValueError('El proveedor no completó la búsqueda')
-    records=indexed_file_rows(payload.get('organic_results') or [],selected)
+    candidates=payload.get('organic_results') or []
+    if not isinstance(candidates,list):
+        raise ValueError('Respuesta del índice no válida')
+    records=indexed_file_rows(candidates,selected)
     next_start=None
     next_page=(payload.get('serpapi_pagination') or {}).get('next')
     if isinstance(next_page,str):
@@ -83,7 +86,7 @@ def indexed_file_search(words,selected,start,_key):
                 next_start=candidate
         except (ValueError,TypeError):
             pass
-    return records,next_start
+    return records,next_start,len(candidates)
 
 
 if mode=='En alojamientos de archivos':
@@ -99,6 +102,12 @@ if mode=='En alojamientos de archivos':
     if words and selected:
         google='https://www.google.com/search?'+urlencode({'q':indexed_file_query(words,selected)})
         st.link_button('Abrir búsqueda en Google (sin usar la API)',google)
+        if len(selected)>1:
+            with st.expander('Probar un sitio por separado (sin usar la API)'):
+                st.caption('Esto abre Google con un solo alojamiento cada vez.')
+                for name in selected:
+                    single='https://www.google.com/search?'+urlencode({'q':indexed_file_query(words,(name,))})
+                    st.link_button('Buscar en '+name,single)
     if not index_key:
         st.info('No hay clave de SerpApi configurada para mostrar resultados aquí. Puedes abrir la misma búsqueda en Google.')
     elif selected and words:
@@ -122,7 +131,7 @@ if mode=='En alojamientos de archivos':
             pages=search['pages']
             if left.button('Página anterior de enlaces',disabled=page==0):
                 page-=1
-            if right.button('Siguiente página de enlaces',disabled=page+1>=len(pages) and pages[page][1] is None):
+            if right.button('Siguiente página del índice',disabled=page+1>=len(pages) and pages[page][1] is None,help='El índice puede tener más páginas sin enlaces útiles. Una página nueva puede consumir un crédito.'):
                 if page+1<len(pages):
                     page+=1
                 else:
@@ -133,10 +142,15 @@ if mode=='En alojamientos de archivos':
             if search['page']!=page:
                 search['page']=page
                 st.rerun()
-            records,_=pages[page]
-            st.caption(f'{len(records)} enlaces en la página {page+1}')
+            records,next_start,total_candidates=pages[page]
+            st.caption(f'Página {page+1} del índice: {len(records)} enlaces compartidos de {total_candidates} resultados web.')
             if not records:
-                st.info('No se encontraron enlaces compartidos de esos sitios en esta página del índice. Eso no significa que el archivo no exista.')
+                if total_candidates:
+                    st.info('Google devolvió resultados, pero ninguno era un enlace de archivo o álbum reconocido de los sitios elegidos.')
+                else:
+                    st.info('Google no devolvió resultados web en esta página. Esto no significa que el archivo no exista.')
+                if next_start is not None:
+                    st.caption('Que haya una página siguiente no garantiza archivos. Puedes comprobar cada sitio en Google sin gastar créditos.')
             for name,title,link in records:
                 st.text(f'{name} · {title}')
                 st.link_button('Abrir enlace original',link)

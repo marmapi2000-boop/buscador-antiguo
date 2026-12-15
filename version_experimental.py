@@ -89,7 +89,7 @@ if mode=='Por palabras en Internet':
     dated=st.checkbox('Limitar Google Imágenes por años',value=False)
     years=st.slider('Intervalo de años',1996,2026,(2005,2020)) if dated else None
     if dated: st.caption('Solo Google aplica este intervalo; no equivale a una fecha de captura archivada.')
-    groups={'Buscadores generales':['Google Imágenes','Bing Imágenes','DuckDuckGo Imágenes','Brave Imágenes'],'Archivos históricos':['Internet Archive','Arquivo.pt Images','Library of Congress'],'Colecciones abiertas y arte':['Openverse','Wikimedia Commons','Art Institute of Chicago'],'Comunidades fotográficas':['Flickr Commons','Zenfolio API'],'Bancos de fotografías':['Pexels','Pixabay','Unsplash']}
+    groups={'Buscadores generales':['Google Imágenes','Bing Imágenes','DuckDuckGo Imágenes','Brave Imágenes'],'Archivos históricos':['Internet Archive','Arquivo.pt Images','Library of Congress'],'Colecciones abiertas y arte':['Openverse','Wikimedia Commons','Art Institute of Chicago','Cleveland Museum of Art'],'Comunidades fotográficas':['Flickr Commons','Zenfolio API'],'Bancos de fotografías':['Pexels','Pixabay','Unsplash']}
     photo_sites={'Zenfolio':'zenfolio.com','500px':'500px.com','SmugMug':'smugmug.com','Photo.net':'photo.net','1x':'1x.com','Fotocommunity':'fotocommunity.com','YouPic':'youpic.com','Behance':'behance.net','DeviantArt':'deviantart.com','Flickr':'flickr.com'}
     site=st.selectbox('Comunidad fotográfica (búsqueda pública por dominio)',['Todas las fuentes']+list(photo_sites))
     if site!='Todas las fuentes':
@@ -212,7 +212,17 @@ if mode=='Por palabras en Internet':
                     if not link or urlparse(link).scheme!='https': continue
                     items.append({'title':x.get('Title'),'description':x.get('Caption'),'tags':x.get('Keywords'),'url':link,'foreign_landing_url':link,'link_only':True})
                 return items,page*size<int(p.get('Total',page*size))
-            providers=[('Zenfolio API',zenfolio),('Art Institute of Chicago',art_institute),('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
+            def cleveland():
+                r=requests.get('https://openaccess-api.clevelandart.org/api/artworks/',params={'q':q,'limit':size,'skip':(page-1)*size,'has_image':1,'cc0':1},timeout=20)
+                r.raise_for_status()
+                d=r.json()
+                items=[]
+                for x in d.get('data',[]):
+                    url=((x.get('images') or {}).get('web') or {}).get('url')
+                    if url:
+                        items.append({'title':x.get('title'),'description':x.get('creation_date'),'tags':str(x.get('creators') or []),'url':url,'foreign_landing_url':x.get('url')})
+                return items,len(d.get('data',[]))==size
+            providers=[('Cleveland Museum of Art',cleveland),('Zenfolio API',zenfolio),('Art Institute of Chicago',art_institute),('Openverse',openverse),('Wikimedia Commons',commons),('Internet Archive',internet_archive),('Arquivo.pt Images',arquivo_images)]
             if _serp_key:
                 for name,engine in [('Google Imágenes','google_images'),('Bing Imágenes','bing_images'),('DuckDuckGo Imágenes','duckduckgo_images')]:
                     providers.append((name,lambda engine=engine:serp(engine)))

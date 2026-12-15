@@ -1,6 +1,6 @@
 import streamlit as st
 import requests, json, re, concurrent.futures, time
-from urllib.parse import urlparse, unquote, quote
+from urllib.parse import urlparse, unquote, quote, parse_qs, urlencode
 from datetime import datetime, timedelta
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
 st.title('🔎 Buscador Antiguo 7.0 experimental')
@@ -20,7 +20,127 @@ with st.sidebar:
     st.download_button('Exportar historial y favoritos',json.dumps({'history':st.session_state.history,'favorites':st.session_state.favorites},ensure_ascii=False),file_name='buscador.json')
 
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
-mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen'],horizontal=True)
+mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen','En alojamientos de archivos'],horizontal=True)
+FILE_HOSTS = {
+    'Bunkr': (('bunkr.si','bunkr.cr'), ('a','f')),
+    'GoonBox': (('goonbox.cr',), ('a','album','img','u')),
+    'Gofile': (('gofile.io',), ('d',)),
+    'Filester': (('filester.me','filester.sh'), ('d','f')),
+}
+
+
+def indexed_file_query(words, selected):
+    domains=[domain for name in selected for domain in FILE_HOSTS[name][0]]
+    return words+' ('+' OR '.join('site:'+domain for domain in domains)+')'
+
+
+def indexed_file_rows(raw, selected):
+    recognized={}
+    for name in selected:
+        domains,paths=FILE_HOSTS[name]
+        recognized.update((domain,(name,paths)) for domain in domains)
+    results={}
+    for item in raw:
+        if not isinstance(item,dict) or not isinstance(item.get('link'),str):
+            continue
+        link=item['link']
+        if any(c.isspace() or c=='\\' for c in link):
+            continue
+        try:
+            u=urlparse(link)
+            host=(u.hostname or '').removeprefix('www.')
+            if u.scheme!='https' or host not in recognized or u.username or u.password or u.port is not None:
+                continue
+        except ValueError:
+            continue
+        name,paths=recognized[host]
+        share=re.fullmatch(r'/([a-z]+)/([A-Za-z0-9._-]{1,160})/?',u.path)
+        if not share or share[1] not in paths or share[2] in ('.','..'):
+            continue
+        public_link='https://'+host+u.path.rstrip('/')
+        title=' '.join(str(item.get('title') or 'Enlace compartido').split())[:180]
+        results.setdefault(public_link,(name,title,public_link))
+    return list(results.values())
+
+
+@st.cache_data(ttl=600,max_entries=120,show_spinner=False)
+def indexed_file_search(words,selected,start,_key):
+    q=indexed_file_query(words,selected)
+    response=requests.get('https://serpapi.com/search.json',
+                          params={'engine':'google','q':q,'start':start,'hl':'es','api_key':_key},
+                          timeout=(5,15))
+    response.raise_for_status()
+    payload=response.json()
+    if payload.get('error'):
+        raise ValueError('El proveedor no completó la búsqueda')
+    records=indexed_file_rows(payload.get('organic_results') or [],selected)
+    next_start=None
+    next_page=(payload.get('serpapi_pagination') or {}).get('next')
+    if isinstance(next_page,str):
+        try:
+            candidate=int(parse_qs(urlparse(next_page).query).get('start',[''])[0])
+            if start<candidate<=1000:
+                next_start=candidate
+        except (ValueError,TypeError):
+            pass
+    return records,next_start
+
+
+if mode=='En alojamientos de archivos':
+    import os
+    st.subheader('Buscar enlaces de archivos públicos')
+    st.caption('Busca páginas compartidas que Google haya indexado. No busca dentro de carpetas privadas ni comprueba o descarga los archivos.')
+    words=' '.join(st.text_input('Nombre, tema o palabras del archivo',max_chars=200).split())
+    selected=tuple(st.multiselect('Sitios',list(FILE_HOSTS),default=list(FILE_HOSTS)))
+    try:
+        index_key=os.environ.get('SERPAPI_KEY') or st.secrets.get('SERPAPI_KEY','')
+    except Exception:
+        index_key=os.environ.get('SERPAPI_KEY','')
+    if words and selected:
+        google='https://www.google.com/search?'+urlencode({'q':indexed_file_query(words,selected)})
+        st.link_button('Abrir búsqueda en Google (sin usar la API)',google)
+    if not index_key:
+        st.info('No hay clave de SerpApi configurada para mostrar resultados aquí. Puedes abrir la misma búsqueda en Google.')
+    elif selected and words:
+        def load_indexed_page(start):
+            with st.spinner('Consultando enlaces indexados…'):
+                try:
+                    return indexed_file_search(words,selected,start,index_key)
+                except (requests.RequestException,ValueError,TypeError):
+                    st.warning('No se pudo consultar el índice ahora. Puedes abrir la búsqueda en Google.')
+                    return None
+
+        if st.button('Buscar enlaces',type='primary'):
+            st.session_state.pop('indexed_file_results',None)
+            found=load_indexed_page(0)
+            if found is not None:
+                st.session_state.indexed_file_results={'query':(words,selected),'pages':[found],'page':0}
+        search=st.session_state.get('indexed_file_results')
+        if search and search['query']==(words,selected):
+            left,right=st.columns(2)
+            page=search['page']
+            pages=search['pages']
+            if left.button('Página anterior de enlaces',disabled=page==0):
+                page-=1
+            if right.button('Siguiente página de enlaces',disabled=page+1>=len(pages) and pages[page][1] is None):
+                if page+1<len(pages):
+                    page+=1
+                else:
+                    found=load_indexed_page(pages[page][1])
+                    if found is not None:
+                        pages.append(found)
+                        page+=1
+            if search['page']!=page:
+                search['page']=page
+                st.rerun()
+            records,_=pages[page]
+            st.caption(f'{len(records)} enlaces en la página {page+1}')
+            if not records:
+                st.info('No se encontraron enlaces compartidos de esos sitios en esta página del índice. Eso no significa que el archivo no exista.')
+            for name,title,link in records:
+                st.text(f'{name} · {title}')
+                st.link_button('Abrir enlace original',link)
+    st.stop()
 if mode=='Por imagen':
     import os
     st.subheader('Buscar copias de una fotografía')

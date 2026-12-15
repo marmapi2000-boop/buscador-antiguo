@@ -1,6 +1,7 @@
 import streamlit as st
 import requests, json, re, concurrent.futures, time
 from urllib.parse import urlparse, unquote
+from datetime import datetime, timedelta
 st.set_page_config(page_title='Buscador Antiguo',page_icon='🔎',layout='wide')
 st.title('🔎 Buscador Antiguo 7.0 experimental')
 st.session_state.setdefault('favorites',{})
@@ -359,7 +360,11 @@ domain=st.text_input('Dominio o dirección de página','skinography.net')
 st.caption('Admite dominios y direcciones completas. Para una página concreta busca imágenes archivadas bajo su ruta; no incluye automáticamente imágenes alojadas en otras rutas.')
 a,b=st.slider('Años',1996,2026,(2016,2024))
 BATCH=500
-phrase=st.text_input('Frase exacta (opcional)',placeholder='"sesión de estudio"')
+ARQUIVO_BATCH=2000
+maximum=st.checkbox('Máxima cobertura',value=False)
+if maximum:
+    st.caption('Busca en el dominio completo y sus subdominios. No filtra por frase ni agrupa capturas; también busca referencias de imágenes en galerías archivadas. Puede tardar más.')
+phrase=st.text_input('Frase exacta (opcional)',disabled=maximum,placeholder='"sesión de estudio"')
 st.caption('Busca en nombres y rutas de imágenes archivadas; no reconoce texto dentro de la foto ni descripciones de páginas.')
 
 def normalized(value):
@@ -382,44 +387,90 @@ def archive_get(endpoint, **kwargs):
             if attempt==2: raise
             time.sleep(2**attempt)
 
-def query(source,domain,a,b):
-    if source!='Wayback Machine':
-        return query_interval(source,domain,a,b)
-    combined=[]; completed=[]; failed=[]
-    for year in range(a,b+1):
-        rows,status=query_interval(source,domain,year,year)
-        combined.extend(rows)
-        if status.startswith('Fin de resultados'):
-            completed.append(str(year))
-        else:
-            failed.append(str(year)+': '+status)
-            if 'HTTP 429' in status or 'HTTP 403' in status or 'HTTP 503' in status:
-                if year<b: failed.append(f'{year+1}–{b}: no consultados por error del servidor')
-                break
-        time.sleep(1)
-    return list(dict.fromkeys(combined)), 'Años completados: '+(', '.join(completed) or 'ninguno')+(' | Incompletos: '+'; '.join(failed) if failed else '')
+def query_arquivo(source, domain, start, end):
+    """Split saturated Arquivo.pt queries using inclusive UTC date windows."""
+    endpoint = 'https://arquivo.pt/wayback/cdx'
+    second = timedelta(seconds=1)
+    pending = [(start, end)]
+    out, seen, gaps = [], set(), []
+    unusable = False
+    try:
+        while pending:
+            left, right = pending.pop()
+            low, high = (t.strftime('%Y%m%d%H%M%S') for t in (left, right))
+            params = {
+                'url': domain, 'matchType': 'prefix' if '/' in domain else 'domain',
+                'from': low, 'to': high, 'output': 'json', 'limit': ARQUIVO_BATCH,
+                'filter': ['=status:200', '~mime:image/.*'],
+            }
+            response = archive_get(endpoint, params=params, timeout=(8,25),
+                                   headers={'User-Agent': 'BuscadorAntiguo/7.0'})
+            raw_rows = 0
+            for line in response.text.splitlines():
+                if not line.strip():
+                    continue
+                raw_rows += 1
+                row = json.loads(line)
+                url, stamp = row.get('url') or row.get('original'), row.get('timestamp')
+                if not isinstance(stamp, str) or not re.fullmatch(r'[0-9]{14}', stamp):
+                    unusable = True
+                    continue
+                if not low <= stamp <= high:
+                    # Do not keep splitting if the provider doesn't honor the window.
+                    return out, 'Consulta incompleta: Arquivo.pt devolvió registros fuera del intervalo solicitado'
+                try:
+                    valid_url = isinstance(url, str) and urlparse(url).scheme in ('http', 'https')
+                except ValueError:
+                    valid_url = False
+                if not valid_url:
+                    unusable = True
+                    continue
+                key = (url, stamp)
+                if key not in seen:
+                    seen.add(key)
+                    out.append((source, stamp, url, 'https://arquivo.pt/wayback/'+stamp+'id_/'+url))
+            # The limit counts raw rows, including duplicate or unusable records.
+            if raw_rows >= ARQUIVO_BATCH:
+                if left == right:
+                    gaps.append(low)
+                else:
+                    # Adjacent inclusive windows: no overlap, no missing second.
+                    middle = left + second * ((right - left) // second // 2)
+                    pending.extend(((middle + second, right), (left, middle)))
+            if pending:
+                time.sleep(.6)
+    except requests.exceptions.HTTPError as e:
+        code = e.response.status_code if e.response is not None else 'desconocido'
+        return out, f'Consulta incompleta: HTTP {code}'
+    except Exception as e:
+        return out, f'Consulta incompleta: {type(e).__name__}'
+    reasons = []
+    if gaps:
+        reasons.append(f'intervalos de un segundo con el límite alcanzado: {len(gaps)} (primero: {gaps[0]} UTC)')
+    if unusable:
+        reasons.append('se omitieron registros con fecha o URL no utilizable')
+    if reasons:
+        return out, 'Consulta incompleta: ' + '; '.join(reasons)
+    return out, 'Fin de resultados devueltos por el proveedor'
+
 
 def query_interval(source,domain,a,b):
-    way=source=='Wayback Machine'
-    endpoint='https://web.archive.org/cdx/search/cdx' if way else 'https://arquivo.pt/wayback/cdx'
-    out=[]; seen=set(); offset=0; resume=None
+    if source!='Wayback Machine':
+        return query_arquivo(source,domain,datetime(a,1,1),datetime(b,12,31,23,59,59))
+    endpoint='https://web.archive.org/cdx/search/cdx'
+    out=[]; seen=set(); resume=None
     try:
         while True:
-            params={'url':domain,'matchType':'prefix' if '/' in domain else 'domain','from':a,'to':b,'output':'json','limit':BATCH,'filter':['statuscode:200','mimetype:image/.*'] if way else ['=status:200','~mime:image/.*']}
-            if way:
-                params['showResumeKey']='true'
-                if resume: params['resumeKey']=resume
-            else: params['offset']=offset
+            params={'url':domain,'matchType':'prefix' if '/' in domain else 'domain','from':a,'to':b,'output':'json','limit':BATCH,'filter':['statuscode:200','mimetype:image/.*']}
+            params['showResumeKey']='true'
+            if resume: params['resumeKey']=resume
             r=archive_get(endpoint,params=params,timeout=(8,25),headers={'User-Agent':'BuscadorAntiguo/7.0'})
             if not r.text.strip(): break
-            if way:
-                data=r.json(); rows=[]; nextkey=None
-                if not data: break
-                for x in data[1:]:
-                    if isinstance(x,list) and len(x)==len(data[0]): rows.append(dict(zip(data[0],x)))
-                    elif isinstance(x,list) and len(x)==1: nextkey=x[0]
-            else:
-                rows=[json.loads(x) for x in r.text.splitlines() if x.strip()]
+            data=r.json(); rows=[]; nextkey=None
+            if not data: break
+            for x in data[1:]:
+                if isinstance(x,list) and len(x)==len(data[0]): rows.append(dict(zip(data[0],x)))
+                elif isinstance(x,list) and len(x)==1: nextkey=x[0]
             if not rows: break
             fresh=0
             for x in rows:
@@ -427,24 +478,66 @@ def query_interval(source,domain,a,b):
                 if not u or not re.fullmatch(r'\d{14}',t) or urlparse(u).scheme not in ('http','https'): continue
                 if (u,t) in seen: continue
                 seen.add((u,t)); fresh+=1
-                out.append((source,t,u,('https://web.archive.org/web/' if way else 'https://arquivo.pt/wayback/')+t+'id_/'+u))
+                out.append((source,t,u,'https://web.archive.org/web/'+t+'id_/'+u))
             if not fresh: return out,'Paginación repetida o sin registros válidos; cobertura no confirmada'
-            if way:
-                if not nextkey: break
-                if nextkey==resume: return out,'Cursor repetido; cobertura no confirmada'
-                resume=nextkey
-            else:
-                if len(rows)<BATCH: break
-                offset+=len(rows)
+            if not nextkey: break
+            if nextkey==resume: return out,'Cursor repetido; cobertura no confirmada'
+            resume=nextkey
             time.sleep(.5)
         return out,'Fin de resultados devueltos por el proveedor'
     except requests.exceptions.ConnectionError: return out,'Consulta incompleta: conexión rechazada o no disponible tras 3 intentos'
     except requests.exceptions.Timeout: return out,'Consulta incompleta: tiempo de espera agotado tras 3 intentos'
-    except requests.exceptions.HTTPError as e: return out,f'Consulta incompleta: HTTP {e.response.status_code}'
+    except requests.exceptions.HTTPError as e: return out,f'Consulta incompleta: HTTP {e.response.status_code if e.response is not None else "desconocido"}'
     except Exception as e: return out,f'Consulta incompleta: {type(e).__name__}'
 
-explore=st.checkbox('Explorar galerías enlazadas (experimental)',value=False)
-def explore_archived(target,a,b):
+
+def archive_search(target, first, last, report):
+    sources = ('Wayback Machine', 'Arquivo.pt')
+    stopped, coverage, rows, messages = set(), {source: {} for source in sources}, [], []
+    total = (last-first+1)*len(sources)
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        for year in range(first,last+1):
+            report(done,total,f'Consultando {year} · {len(rows)} registros recuperados')
+            futures = {}
+            for source in sources:
+                if source in stopped:
+                    coverage[source][year] = 'sin consultar'
+                else:
+                    futures[pool.submit(query_interval,source,target,year,year)] = source
+            if not futures:
+                continue
+            for future in concurrent.futures.as_completed(futures):
+                source = futures[future]
+                batch,status = future.result()
+                rows.extend(batch)
+                done += 1
+                coverage[source][year] = 'completado' if status.startswith('Fin de resultados') else 'incompleto'
+                messages.append(f'{source} {year}: {len(batch)} registros · {status}')
+                if any(code in status for code in ('HTTP 429','HTTP 403','HTTP 503')):
+                    stopped.add(source)
+                report(done,total,f'{done}/{total} consultas terminadas · {len(rows)} registros')
+            if year<last and len(stopped)<len(sources):
+                time.sleep(.6)
+    return rows, messages, coverage
+
+
+def coverage_summary(coverage):
+    labels = ('completado','incompleto','sin consultar')
+    for source, years in coverage.items():
+        categories = [', '.join(str(year) for year,state in years.items() if state==label) or 'ninguno' for label in labels]
+        yield f'{source} · Completados: {categories[0]} · Incompletos: {categories[1]} · Sin consultar: {categories[2]}'
+
+
+def in_gallery_scope(host, scope, include_subdomains):
+    if not host or not scope:
+        return False
+    root = scope.removeprefix('www.')
+    return host.removeprefix('www.') == root or (include_subdomains and host.endswith('.'+root))
+
+
+explore=maximum or st.checkbox('Explorar galerías enlazadas (experimental)',value=False)
+def explore_archived(target,a,b,include_subdomains=False,scope_host=None):
     from html.parser import HTMLParser
     from urllib.parse import urljoin
     from collections import deque
@@ -454,22 +547,33 @@ def explore_archived(target,a,b):
         def handle_starttag(self,tag,attrs):
             d=dict(attrs)
             if tag in ('img','source'):
-                for k in ('src','data-src','data-original'):
+                for k in ('src','data-src','data-original','data-lazy-src','data-original-src'):
                     if d.get(k): self.images.append(d[k])
                 for k in ('srcset','data-srcset'):
                     for part in (d.get(k) or '').split(','):
                         if part.strip(): self.images.append(part.strip().split()[0])
+            if tag=='meta' and (d.get('property') or d.get('name')) in ('og:image','og:image:url','twitter:image') and d.get('content'):
+                self.images.append(d['content'])
             if tag=='a' and d.get('href'): self.links.append(d['href'])
     endpoint='https://web.archive.org/cdx/search/cdx'
-    host=urlparse('https://'+target).hostname
-    queue=deque(['https://'+target]); visited=set(); found={}; failures=0
+    host=scope_host or urlparse('https://'+target).hostname
+    seeds=['https://'+target]
+    if include_subdomains:
+        seeds.extend(['http://'+target, 'https://'+host+'/', 'http://'+host+'/'])
+        alternate=host[4:] if host.startswith('www.') else 'www.'+host
+        seeds.extend(['https://'+alternate+'/', 'http://'+alternate+'/'])
+    queue=deque(dict.fromkeys(seeds)); visited=set(); found={}; failures=0
+    checked_captures=0; page_limit=40; capture_limit=120; limited=False
     session=requests.Session()
-    session.headers['User-Agent']='BuscadorAntiguo/6.2'
+    session.headers['User-Agent']='BuscadorAntiguo/7.0'
     def original(base,ref):
         u=urljoin(base,ref)
         m=re.match(r'https?://web\.archive\.org/web/\d+(?:[a-z_]+)?/(https?://.*)',u)
         return m.group(1) if m else u
     while queue:
+        if len(visited)>=page_limit or checked_captures>=capture_limit:
+            limited=True
+            break
         page=queue.popleft()
         if page in visited: continue
         visited.add(page)
@@ -478,26 +582,44 @@ def explore_archived(target,a,b):
             resp.raise_for_status()
             captures=resp.json() if resp.text.strip() else []
             for t,u in captures[1:]:
+                if checked_captures>=capture_limit:
+                    limited=True
+                    break
+                checked_captures+=1
                 try:
                     replay='https://web.archive.org/web/'+t+'id_/'+u
                     rr=session.get(replay,timeout=25);rr.raise_for_status()
                     if 'text/html' not in rr.headers.get('Content-Type',''): continue
                     p=Parser();p.feed(rr.text)
                     for ref in p.images+p.links:
-                        img=original(u,ref)
-                        if urlparse(img).scheme not in ('http','https'): continue
+                        img=original(u,ref).split('#',1)[0]
+                        parsed=urlparse(img)
+                        if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password: continue
                         if ref in p.images or re.search(r'\.(?:jpg|jpeg|png|gif|webp|avif)(?:$|\?)',img,re.I):
-                            found.setdefault(img,('Wayback Machine',t,img,'https://web.archive.org/web/'+t+'id_/'+img))
+                            key=(img,t) if include_subdomains else img
+                            found.setdefault(key,('Referencia en galería (Wayback)',t,img,'https://web.archive.org/web/'+t+'id_/'+img))
                         elif ref in p.links:
                             parsed=urlparse(img)
-                            if (parsed.hostname or '').removeprefix('www.')==(host or '').removeprefix('www.') and re.search(r'galer|gallery|album|portfolio|/fp\d+|[?&]page=',img,re.I):
+                            if in_gallery_scope(parsed.hostname,host,include_subdomains) and re.search(r'galer|gallery|album|portfolio|photos|fotograf|/fp\d+|[?&]page=',parsed.path+'?'+parsed.query,re.I):
                                 if re.search(r'logout|login|delete|register',img,re.I): continue
                                 img=img.split('#')[0]
                                 if img not in visited: queue.append(img)
+                except requests.exceptions.HTTPError as error:
+                    failures+=1
+                    if error.response is not None and error.response.status_code in (403,429,503):
+                        queue.clear()
+                        break
                 except Exception: failures+=1
                 time.sleep(.3)
+        except requests.exceptions.HTTPError as error:
+            failures+=1
+            if error.response is not None and error.response.status_code in (403,429,503):
+                break
         except Exception: failures+=1
-    return list(found.values()),f'Exploración: {len(visited)} páginas consultadas, {len(found)} referencias de imágenes no verificadas, {failures} errores'
+    summary=f'Exploración de galerías (Wayback): {len(visited)} páginas, {checked_captures} copias HTML revisadas, {len(found)} referencias a imágenes'
+    if limited: summary+=f' · límite de exploración alcanzado ({page_limit} páginas o {capture_limit} copias HTML)'
+    if failures: summary+=f' · {failures} errores'
+    return list(found.values()), ('Consulta incompleta: ' if limited or failures else '')+summary
 
 if st.button('Buscar fotografías archivadas',type='primary'):
     raw=domain.strip()
@@ -510,55 +632,52 @@ if st.button('Buscar fotografías archivadas',type='primary'):
         if parsed.query and not path: d=host+'/?'+parsed.query
     except ValueError:
         st.error('Introduce un dominio o una dirección web válida.');st.stop()
-    if '/' in d: st.info('Búsqueda por ruta de URL archivada; las imágenes guardadas fuera de esta ruta pueden no aparecer.')
+    scope=host.removeprefix('www.') if maximum else host
+    target=scope if maximum else d
+    if not maximum and '/' in d:
+        st.info('Búsqueda por ruta de URL archivada; las imágenes guardadas fuera de esta ruta pueden no aparecer.')
+    if maximum and d!=target:
+        st.info(f'Consultando todo {target} y sus subdominios; la dirección introducida también se usa como punto de partida para las galerías.')
     remember(d)
-    st.session_state.rows=[];st.session_state.errors=[];st.session_state.page=1
-    progress=st.progress(0,text='Iniciando búsqueda exhaustiva…')
-    live=st.empty()
-    total=b-a+2
-    done=0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        arquivo=pool.submit(query_interval,'Arquivo.pt',d,a,b)
-        for year in range(a,b+1):
-            live.info(f'Wayback Machine: consultando {year} · {len(st.session_state.rows)} registros recuperados')
-            rows,msg=query_interval('Wayback Machine',d,year,year)
-            st.session_state.rows.extend(rows)
-            st.session_state.errors.append(f'Wayback {year}: {len(rows)} registros · {msg}')
-            done+=1
-            if arquivo is not None and arquivo.done():
-                ar,am=arquivo.result()
-                st.session_state.rows.extend(ar)
-                st.session_state.errors.append(f'Arquivo.pt: {len(ar)} registros · {am}')
-                arquivo=None
-                done+=1
-            progress.progress(done/total,text=f'{done}/{total} consultas terminadas · {len(st.session_state.rows)} registros')
-            if any(code in msg for code in ('HTTP 429','HTTP 403','HTTP 503')):
-                if year<b: st.session_state.errors.append(f'Consulta incompleta: Wayback {year+1}–{b} no consultados por error del servidor')
-                break
-        if arquivo is not None:
-            live.info('Esperando respuesta de Arquivo.pt…')
-            ar,am=arquivo.result()
-            st.session_state.rows.extend(ar)
-            st.session_state.errors.append(f'Arquivo.pt: {len(ar)} registros · {am}')
-            done+=1
-        progress.progress(done/total,text=f'{done}/{total} consultas terminadas · {len(st.session_state.rows)} registros')
-        live.info('Búsqueda finalizada' if done==total else 'Búsqueda parcial: consulta el diagnóstico')
+    st.session_state.clear_result_mode=maximum
+    st.session_state.page=1
+    progress=st.progress(0,text='Iniciando búsqueda de archivos…')
+    def report(done,total,message):
+        progress.progress(done/total,text=message)
+    rows,messages,coverage=archive_search(target,a,b,report)
     if explore:
-        with st.spinner('Explorando páginas y galerías públicas archivadas…'):
-            extra,msg=explore_archived(d,a,b)
-            st.session_state.rows.extend(extra)
-            st.session_state.errors.append(msg)
+        blocked=any(msg.startswith('Wayback Machine ') and any(code in msg for code in ('HTTP 429','HTTP 403','HTTP 503')) for msg in messages)
+        if blocked:
+            messages.append('Consulta incompleta: galerías no consultadas debido a la respuesta de Wayback Machine.')
+        else:
+            with st.spinner('Explorando páginas y galerías públicas archivadas…'):
+                extra,msg=explore_archived(d,a,b,maximum,scope)
+                rows.extend(extra)
+                messages.append(msg)
+    st.session_state.archive_incomplete=any(state!='completado' for years in coverage.values() for state in years.values()) or any('Consulta incompleta' in msg or 'cobertura no confirmada' in msg for msg in messages)
+    st.session_state.rows=rows
+    st.session_state.errors=messages
+    st.session_state.archive_coverage=list(coverage_summary(coverage))
+if 'archive_incomplete' in st.session_state:
+    if st.session_state.archive_incomplete:
+        st.warning('Búsqueda parcial: revisa la cobertura abajo. Se conservan los resultados recuperados.')
+    else:
+        st.info('Consulta completada. Esto no garantiza que los archivos hayan conservado todas las fotografías.')
+for summary in st.session_state.get('archive_coverage',[]):
+    st.write(summary)
 for msg in st.session_state.get('errors',[]):
     if 'Consulta incompleta' in msg or 'cobertura no confirmada' in msg: st.warning(msg)
     else: st.write(msg)
 if 'rows' in st.session_state:
     rows=list(dict.fromkeys(st.session_state.rows))
     term=normalized(phrase.strip().strip('\"“”').strip())
-    if term:
+    result_maximum=st.session_state.get('clear_result_mode',False)
+    if term and not result_maximum:
         pattern=r'(?<!\w)'+re.escape(term)+r'(?!\w)'
         rows=[r for r in rows if re.search(pattern,normalized(urlparse(r[2]).path+' '+urlparse(r[2]).query))]
-    if st.checkbox('Agrupar capturas de la misma URL',value=False): rows=list({r[2]:r for r in rows}.values())
-    verify=st.checkbox('Verificar imágenes de la página y recuperar otras capturas',value=True)
+    if not result_maximum and st.checkbox('Agrupar capturas de la misma URL',value=False):
+        rows=list({r[2]:r for r in rows}.values())
+    verify=st.checkbox('Verificar las imágenes de esta página' if result_maximum else 'Verificar imágenes de la página y recuperar otras capturas',value=True,key='archive_verify_max' if result_maximum else 'archive_verify_standard')
     st.subheader(f'{len(rows)} registros (verificación por página)')
     if not rows:
         if any('Consulta incompleta' in m or 'cobertura no confirmada' in m for m in st.session_state.get('errors',[])):
@@ -592,7 +711,7 @@ if 'rows' in st.session_state:
     batch=rows[start:start+size]
     def recover(r):
         data=verified(r[3])
-        if data: return data
+        if data or result_maximum: return data
         for other in rows:
             if other[2]==r[2] and other[3]!=r[3]:
                 data=verified(other[3])
@@ -608,15 +727,21 @@ if 'rows' in st.session_state:
     displayed=0
     for i,r in enumerate(batch):
         data=images[i]
-        if verify and not data: continue
-        if data:
+        if verify and not data and not result_maximum: continue
+        if data and not result_maximum:
             digest=hashlib.sha256(data).hexdigest()
             if digest in fingerprints: continue
             fingerprints.add(digest)
         if displayed%2==0: cols=st.columns(2)
         with cols[displayed%2]:
-            st.image(data if verify else r[3]);favorite(r[3],r[2],f'fav-{start+i}');st.caption(f'{start+i+1} · {r[0]} · {r[1][:8]}');st.link_button('Abrir captura',r[3])
+            if data: st.image(data)
+            elif not verify and not result_maximum: st.image(r[3])
+            if result_maximum:
+                st.caption('Imagen legible en esta captura' if data else 'Referencia: no se pudo abrir la imagen' if verify else 'Referencia: imagen aún no verificada')
+            favorite(r[3],r[2],f'fav-{start+i}')
+            st.caption(f'{start+i+1} · {r[0]} · {r[1][:8]}')
+            st.link_button('Abrir captura',r[3])
         displayed+=1
     if displayed==0: st.info('No hay imágenes legibles en esta página. Puedes probar otra página o desactivar la verificación.')
-    if verify: st.caption(f'{sum(x is not None for x in images)} archivos legibles de {len(batch)} registros antes de eliminar duplicados.')
+    if verify: st.caption(f'{sum(x is not None for x in images)} archivos legibles de {len(batch)} registros en esta página.')
     st.button('Página siguiente ↓',on_click=move,args=(1,),disabled=st.session_state.page>=pages)

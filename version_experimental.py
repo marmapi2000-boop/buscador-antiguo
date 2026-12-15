@@ -86,6 +86,9 @@ if mode=='Por imagen':
 if mode=='Por palabras en Internet':
     words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
     size=st.selectbox('Imágenes por página',[20,40],index=0)
+    dated=st.checkbox('Limitar Google Imágenes por años',value=False)
+    years=st.slider('Intervalo de años',1996,2026,(2005,2020)) if dated else None
+    if dated: st.caption('Solo Google aplica este intervalo; no equivale a una fecha de captura archivada.')
     groups={'Buscadores generales':['Google Imágenes','Bing Imágenes','DuckDuckGo Imágenes','Brave Imágenes'],'Archivos históricos':['Internet Archive','Arquivo.pt Images','Library of Congress'],'Colecciones abiertas y arte':['Openverse','Wikimedia Commons','Art Institute of Chicago'],'Comunidades fotográficas':['Flickr Commons','Zenfolio API'],'Bancos de fotografías':['Pexels','Pixabay','Unsplash']}
     photo_sites={'Zenfolio':'zenfolio.com','500px':'500px.com','SmugMug':'smugmug.com','Photo.net':'photo.net','1x':'1x.com','Fotocommunity':'fotocommunity.com','YouPic':'youpic.com','Behance':'behance.net','DeviantArt':'deviantart.com','Flickr':'flickr.com'}
     site=st.selectbox('Comunidad fotográfica (búsqueda pública por dominio)',['Todas las fuentes']+list(photo_sites))
@@ -112,7 +115,7 @@ if mode=='Por palabras en Internet':
         brave_key=get_key('BRAVE_SEARCH_API_KEY')
         flickr_key=get_key('FLICKR_API_KEY')
         @st.cache_data(ttl=600,show_spinner=False)
-        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain,probe=False):
+        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain,probe=False,years=None):
             def openverse():
                 r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page},timeout=25)
                 r.raise_for_status()
@@ -133,6 +136,8 @@ if mode=='Por palabras en Internet':
                 params={'engine':engine,'q':q+(' site:'+site_domain if site_domain else ''),'api_key':_serp_key}
                 if engine=='google_images': params.update({'ijn':page-1,'safe':'active'})
                 elif page>1: return [],False
+                if engine=='google_images' and years:
+                    params.update({'start_date':str(years[0])+'0101','end_date':str(years[1])+'1231'})
                 r=requests.get('https://serpapi.com/search.json',params=params,timeout=35)
                 r.raise_for_status()
                 d=r.json()
@@ -312,7 +317,7 @@ if mode=='Por palabras en Internet':
                 st.caption('Una respuesta válida no garantiza cobertura completa. Los resultados se cuentan antes del filtro textual.')
                 st.stop()
             with st.spinner('Buscando fotografías…'):
-                data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''))
+                data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''),years=years)
             images=data.get('results',[])
             st.caption(f'{q} · Página {page}')
             outside=sum('Google Imágenes' not in x.get('sources',[x.get('source')]) for x in images)

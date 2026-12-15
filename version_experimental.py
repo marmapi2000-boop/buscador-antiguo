@@ -232,8 +232,10 @@ def image_content_filter(provider, reduced):
 if mode=='Por palabras en Internet':
     words=st.text_input('Palabras o frase exacta',placeholder='"sesión de estudio"')
     size=st.selectbox('Imágenes por página',[20,40],index=0)
-    broad_results=st.checkbox('Mostrar también resultados aproximados',value=True,
-                              help='Muestra lo que enviaron las fuentes, aunque el texto no contenga todas tus palabras. Las coincidencias textuales salen primero. Para ampliar la consulta en origen, no uses comillas.')
+    quoted_query=bool(re.search(r'["“][^"”]+["”]',words))
+    broad_results=st.checkbox('Mostrar también resultados aproximados',value=not quoted_query,
+                              key='broad_results_quoted' if quoted_query else 'broad_results_plain',
+                              help='Muestra lo que enviaron las fuentes, aunque sus metadatos no contengan todas tus palabras. Con comillas, las coincidencias textuales son el criterio predeterminado.')
     less_filter=st.checkbox('Menor filtrado de contenido',value=False,help='Puede mostrar contenido sensible. Al pulsar Buscar imágenes se aplica solo a las fuentes que lo permiten.')
     if less_filter:
         st.caption('Se solicita desactivar el filtro opcional de Google, Bing, Brave y Pixabay y reducirlo en Unsplash y Openverse, si están disponibles y seleccionados. Las demás fuentes conservan sus ajustes.')
@@ -250,17 +252,26 @@ if mode=='Por palabras en Internet':
     selected=st.multiselect('Proveedores',available,default=available,key='selected_providers_'+str(categories))
     if not selected: st.info('Selecciona al menos un proveedor.')
 
-    if st.button('Buscar imágenes',type='primary') and words.strip():
+    if not less_filter:
+        st.caption('Búsqueda amplia: se consultan en paralelo las fuentes disponibles y hasta dos páginas por fuente en cada tanda. Las API de pago pueden consumir créditos.')
+    config={'q':words.strip(),'selected':tuple(selected),'site':photo_sites.get(site,''),'years':years,'reduced':less_filter}
+    search_clicked=st.button('Buscar imágenes',type='primary',disabled=not words.strip() or not selected)
+    if search_clicked:
         remember(words.strip())
         st.session_state.global_query=words.strip()
         st.session_state.global_less_filter=less_filter
         st.session_state.global_page=1
-    test_now=st.button('Probar todas las API',help='Consulta de prueba: landscape. Puede consumir créditos de las API configuradas.')
+        st.session_state.global_search_v7={'config':config,'images':[],'active':tuple(selected),'next_page':1,'signatures':{},'failed':[],'unavailable':[],'raw_count':0,'gallery_page':1}
+    with st.expander('Prueba de conexión de las API'):
+        test_now=st.button('Probar todas las API',help='Consulta de prueba: landscape. Puede consumir créditos de las API configuradas.')
     if test_now or st.session_state.get('global_query'):
         q='landscape' if test_now else st.session_state.global_query
         page=1 if test_now else st.session_state.global_page
         applied_filter=False if test_now else st.session_state.get('global_less_filter',False)
-        if not test_now and less_filter!=applied_filter:
+        active_search=st.session_state.get('global_search_v7')
+        if not test_now and active_search and config!=active_search['config']:
+            st.caption('Pulsa «Buscar imágenes» para aplicar los nuevos criterios.')
+        elif not test_now and less_filter!=applied_filter:
             st.caption('Pulsa «Buscar imágenes» para aplicar el cambio de filtrado.')
         import os
         def get_key(name):
@@ -269,8 +280,7 @@ if mode=='Por palabras en Internet':
         serp_key=get_key('SERPAPI_KEY')
         brave_key=get_key('BRAVE_SEARCH_API_KEY')
         flickr_key=get_key('FLICKR_API_KEY')
-        @st.cache_data(ttl=600,show_spinner=False)
-        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain,probe=False,years=None,reduced=False):
+        def global_search(q,page,size,_serp_key,_brave_key,_flickr_key,selected,site_domain,probe=False,years=None,reduced=False,_report=None):
             def openverse():
                 r=requests.get('https://api.openverse.org/v1/images/',params={'q':q,'page_size':size,'page':page,**image_content_filter('Openverse',reduced)},timeout=25)
                 r.raise_for_status()
@@ -442,16 +452,19 @@ if mode=='Por palabras en Internet':
             if not _flickr_key: messages.append('Flickr Commons: pendiente de clave FLICKR_API_KEY')
             if not _serp_key: messages.append('Google, Bing y DuckDuckGo: pendientes de clave SERPAPI_KEY')
             if not _brave_key: messages.append('Brave: pendiente de clave BRAVE_SEARCH_API_KEY')
-            providers=[(name,fn) for name,fn in providers if name in selected and (not site_domain or name=='Google Imágenes' or (site_domain=='zenfolio.com' and name=='Zenfolio API'))]
-            import time
-            diagnostics=[]
+            desired={name for name in selected if not site_domain or name=='Google Imágenes' or (site_domain=='zenfolio.com' and name=='Zenfolio API')}
+            providers=[(name,fn) for name,fn in providers if name in desired]
+            unavailable=sorted(desired-{name for name,fn in providers})
+            import time, hashlib
+            diagnostics=[]; more_sources=[]; failed_sources=[]; signatures={}; done=0
+            if _report: _report(done,len(providers),0,'Iniciando consultas')
             def timed(fn):
                 start=time.monotonic()
                 try:
                     return fn(),None,round(time.monotonic()-start,2)
                 except Exception as exc:
                     return None,exc,round(time.monotonic()-start,2)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6 if reduced else 12) as pool:
                 futures={pool.submit(timed,fn):name for name,fn in providers}
                 for f in concurrent.futures.as_completed(futures):
                     name=futures[f]
@@ -464,15 +477,25 @@ if mode=='Por palabras en Internet':
                         items,has_more=outcome
                         diagnostics.append({'Proveedor':name,'Estado':'Respuesta válida' if items else 'Sin resultados','Resultados':len(items),'Segundos':elapsed})
                         more=more or has_more
+                        if has_more: more_sources.append(name)
+                        keys=sorted(str(x.get('url') or x.get('thumbnail') or '') for x in items)
+                        signatures[name]=hashlib.sha256(json.dumps(keys,ensure_ascii=False).encode()).hexdigest() if keys else None
                         for item in items: item['source']=name
                         results.extend(items)
                         messages.append(f'{name}: {len(items)} resultados')
                     except requests.exceptions.HTTPError as e:
+                        failed_sources.append(name)
                         status=e.response.status_code if e.response is not None else 'desconocido'
                         messages.append(f'{name}: HTTP {status} (consulta incompleta)')
                     except requests.exceptions.Timeout:
+                        failed_sources.append(name)
                         messages.append(f'{name}: tiempo de espera agotado (consulta incompleta)')
-                    except Exception as e: messages.append(f'{name}: consulta fallida ({type(e).__name__})')
+                    except Exception as e:
+                        failed_sources.append(name)
+                        messages.append(f'{name}: consulta fallida ({type(e).__name__})')
+                    finally:
+                        done+=1
+                        if _report: _report(done,len(providers),len(results),name)
             import unicodedata
             def clean(value):
                 value=unicodedata.normalize('NFKC',unquote(str(value or ''))).casefold()
@@ -509,20 +532,120 @@ if mode=='Por palabras en Internet':
             unique=list(merged.values())
             unique.sort(key=lambda item: (not item['text_match'],'Google Imágenes' in item['sources'],str(item.get('title') or '')))
             messages.append(f'{len(unique)} resultados distintos · {sum(x["text_match"] for x in unique)} con coincidencia textual')
-            return {'results':unique,'page_count':page+int(more),'messages':messages,'diagnostics':diagnostics}
+            return {'results':unique,'page_count':page+int(more),'messages':messages,'diagnostics':diagnostics,
+                    'more_sources':more_sources,'failed_sources':failed_sources,'unavailable':unavailable,
+                    'signatures':signatures,'raw_count':len(results)}
+        cached_global_search=st.cache_data(ttl=600,max_entries=120,show_spinner=False)(global_search)
         try:
             if test_now:
                 import time
                 with st.spinner('Probando proveedores desde Streamlit…'):
-                    data=global_search('landscape',1,20,serp_key,brave_key,flickr_key,tuple(n for g in groups.values() for n in g),'',time.time_ns())
+                    data=cached_global_search('landscape',1,20,serp_key,brave_key,flickr_key,tuple(n for g in groups.values() for n in g),'',time.time_ns())
                 st.subheader('Prueba de proveedores')
                 st.dataframe(data.get('diagnostics',[]),hide_index=True,use_container_width=True)
                 for msg in data.get('messages',[]):
                     if 'pendiente' in msg: st.caption(msg)
                 st.caption('Una respuesta válida no garantiza cobertura completa. Los resultados se cuentan antes del filtro textual.')
                 st.stop()
+            if not applied_filter:
+                if not active_search:
+                    st.info('Pulsa «Buscar imágenes» para iniciar una búsqueda con la versión actualizada.')
+                    st.stop()
+                search=active_search
+                cfg=search['config']
+                # Reuse completed batches on reruns, including when changing gallery pages.
+                # Only request more pages when a source advertised a continuation.
+                more_clicked=st.button('Buscar más resultados',disabled=not search['active'],help='Consulta hasta dos páginas adicionales por fuente con paginación. Puede consumir créditos.')
+                run_more=search_clicked or more_clicked
+                if run_more:
+                    progress=st.progress(0,text='Iniciando búsqueda…')
+                    count=st.empty()
+                    rounds=2
+                    for round_index in range(rounds):
+                        if not search['active']: break
+                        current=search['next_page']
+                        def report(done,total,raw,name):
+                            fraction=(round_index+done/max(total,1))/rounds
+                            progress.progress(min(1.0,fraction),text=f'Página de fuentes {current} · {done}/{total} consultas terminadas')
+                            num=sum(not x.get('archive_page') for x in search['images'])
+                            count.caption(f"{num} imágenes acumuladas · {raw} resultados de proveedores en esta página")
+                        data=global_search(cfg['q'],current,40,serp_key,brave_key,flickr_key,tuple(search['active']),cfg['site'],years=cfg['years'],reduced=False,_report=report)
+                        search['raw_count']+=data['raw_count']
+                        search['failed']=sorted(set(search['failed']+data['failed_sources']))
+                        search['unavailable']=sorted(set(search['unavailable']+data['unavailable']))
+                        by_url={(bool(x.get('archive_page')),x.get('url') or x.get('thumbnail')):x for x in search['images']}
+                        for img in data['results']:
+                            key=(bool(img.get('archive_page')),img.get('url') or img.get('thumbnail'))
+                            if key not in by_url:
+                                by_url[key]=img
+                            else:
+                                old=by_url[key]
+                                sources=list(dict.fromkeys(old['sources']+img['sources']))
+                                if img.get('text_match') and not old.get('text_match'):
+                                    by_url[key]=dict(img,sources=sources)
+                                else:
+                                    old['sources']=sources
+                                    if not old.get('thumbnail') and img.get('thumbnail'):
+                                        old['thumbnail']=img['thumbnail']
+                        search['images']=list(by_url.values())
+                        following=[]
+                        for name in data['more_sources']:
+                            signature=data['signatures'].get(name)
+                            seen=search['signatures'].setdefault(name,[])
+                            if signature and signature in seen:
+                                search['failed']=sorted(set(search['failed']+[name]))
+                                continue
+                            if signature: seen.append(signature)
+                            following.append(name)
+                        search['active']=tuple(following)
+                        search['next_page']=current+1
+                        num=sum(not x.get('archive_page') for x in search['images'])
+                        count.caption(f"{num} imágenes acumuladas")
+                    progress.progress(1.0,text='Tanda terminada')
+                    count.empty()
+                returned=search['images']
+                shown=returned if broad_results else [x for x in returned if x.get('text_match')]
+                images=sorted((x for x in shown if not x.get('archive_page')),key=lambda x:not x.get('text_match'))
+                archive_pages=[x for x in shown if x.get('archive_page')]
+                st.subheader(f"{len(images)} fotografías acumuladas")
+                st.caption(cfg['q']+' · '+('Resultados aproximados incluidos' if broad_results else 'Coincidencia textual en los datos disponibles'))
+                if search['failed'] or search['unavailable']:
+                    st.warning('Búsqueda parcial: algunas fuentes no están disponibles o no completaron la consulta.')
+                if search['active']:
+                    st.caption(f"{len(search['active'])} fuentes indican que aún tienen más páginas. Pulsa «Buscar más resultados» para continuar.")
+                else:
+                    st.caption('No quedan más páginas indicadas por las fuentes que respondieron.')
+                if not images:
+                    st.info('No se han recuperado imágenes mostrables con estos criterios en las páginas consultadas.')
+                if archive_pages:
+                    with st.expander(f'Páginas archivadas ({len(archive_pages)})'):
+                        st.caption('Son copias públicas que puedes abrir; no se cuentan como fotos.')
+                        for i,item in enumerate(archive_pages,1):
+                            stamp=item.get('archive_stamp','')
+                            date=f' · {stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}' if stamp else ''
+                            st.text(str(item.get('title') or 'Página archivada')[:180]+date)
+                            st.link_button(f'Abrir copia archivada · {i}',item['foreign_landing_url'])
+                pages=max(1,(len(images)+size-1)//size)
+                search['gallery_page']=min(search['gallery_page'],pages)
+                def gallery_move(n):
+                    search['gallery_page']=max(1,min(pages,search['gallery_page']+n))
+                left,middle,right=st.columns([1,2,1])
+                left.button('Anterior',on_click=gallery_move,args=(-1,),disabled=search['gallery_page']<=1)
+                middle.caption(f"Página de galería {search['gallery_page']}/{pages}")
+                right.button('Siguiente',on_click=gallery_move,args=(1,),disabled=search['gallery_page']>=pages)
+                start=(search['gallery_page']-1)*size
+                for i,img in enumerate(images[start:start+size]):
+                    if i%2==0: cols=st.columns(2)
+                    with cols[i%2]:
+                        url=img.get('thumbnail') or img.get('url')
+                        if url and not img.get('link_only'): st.image(url)
+                        st.caption(str(img.get('title') or 'Fotografía')+' · '+', '.join(img.get('sources',[img.get('source','')])))
+                        if not img.get('text_match'): st.caption('Resultado aproximado')
+                        if img.get('foreign_landing_url'): st.link_button(f'Página original · {start+i+1}',img['foreign_landing_url'])
+                st.caption('Resultados sujetos a la cobertura y las políticas de los proveedores. Algunos solo permiten consultar una página.')
+                st.stop()
             with st.spinner('Buscando fotografías…'):
-                data=global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''),years=years,reduced=applied_filter)
+                data=cached_global_search(q,page,size,serp_key,brave_key,flickr_key,tuple(selected),photo_sites.get(site,''),years=years,reduced=applied_filter)
             returned=data.get('results',[])
             shown=returned if broad_results else [x for x in returned if x.get('text_match')]
             archive_pages=[x for x in shown if x.get('archive_page')]

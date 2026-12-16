@@ -20,7 +20,11 @@ with st.sidebar:
     st.download_button('Exportar historial y favoritos',json.dumps({'history':st.session_state.history,'favorites':st.session_state.favorites},ensure_ascii=False),file_name='buscador.json')
 
 st.caption('Archivos históricos públicos · sin tope propio de resultados')
-mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen','En alojamientos de archivos'],horizontal=True)
+mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen','En alojamientos de archivos','Flickr en archivos'],horizontal=True)
+if mode=='Flickr en archivos':
+    from flickr_archive70 import show as show_flickr_archive
+    show_flickr_archive()
+    st.stop()
 FILE_HOSTS = {
     'Bunkr': (('bunkr.si','bunkr.cr'), ('a','f')),
     'GoonBox': (('goonbox.cr',), ('a','album','img','u')),

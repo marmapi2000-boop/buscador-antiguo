@@ -1,11 +1,13 @@
 """Keyword discovery of public Flickr copies, not a deletion-status checker."""
 from concurrent.futures import ThreadPoolExecutor
 from html import unescape
+from io import BytesIO
 import re
 from urllib.parse import quote, urlsplit
 
 import requests
 import streamlit as st
+from PIL import Image
 
 PAGE_SIZE = 12
 FLICKR = 'https://www.flickr.com'
@@ -103,6 +105,30 @@ def arquivo(q, page, images):
             found.setdefault(p.path.rstrip('/'),(as_text(row.get('title')) or 'Página de Flickr',
                               stamp(row.get('tstamp')),None,saved_page))
     return list(found.values()),bool(records and obj.get('nextPage' if images else 'next_page'))
+
+
+@st.cache_data(ttl=900,max_entries=120,show_spinner=False)
+def archived_preview(url):
+    # Only use actual image bytes served by the public archive, never by Flickr live.
+    if not archive_link(url,image=True):
+        return None
+    try:
+        with requests.get(url,timeout=(4,5),headers=HEADERS,allow_redirects=False,stream=True) as resp:
+            if resp.status_code!=200 or not resp.headers.get('Content-Type','').lower().startswith('image/'):
+                return None
+            data=bytearray()
+            for chunk in resp.iter_content(65536):
+                data.extend(chunk)
+                if len(data)>2000000:
+                    return None
+        with Image.open(BytesIO(data)) as im:
+            if im.width*im.height>20000000: return None
+            im.thumbnail((720,720))
+            out=BytesIO()
+            im.convert('RGB').save(out,format='JPEG',quality=84)
+            return out.getvalue()
+    except (requests.exceptions.RequestException, OSError, ValueError, Image.DecompressionBombError):
+        return None
 
 
 def tag_url(q):
@@ -212,10 +238,14 @@ def show():
         elif not data[0]: st.info('Arquivo.pt no devolvió fotos utilizables en esta página.')
         else:
             st.write(f'{len(data[0])} imágenes archivadas de Flickr')
-            for title,date,image,saved_page in data[0]:
+            with st.spinner('Abriendo las imágenes guardadas…'):
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    previews=list(pool.map(archived_preview,(row[2] for row in data[0])))
+            st.caption(f'{sum(bool(x) for x in previews)} vistas previas disponibles. Los enlaces se conservan cuando una imagen no abre.')
+            for (title,date,image,saved_page),preview in zip(data[0],previews):
                 st.markdown('**'+plain(title)+'**')
                 if date: st.caption('Captura: '+date)
-                st.image(image)
+                if preview: st.image(preview)
                 st.link_button('Abrir imagen archivada',image)
                 if saved_page: st.link_button('Ver página archivada',saved_page)
     with wb:

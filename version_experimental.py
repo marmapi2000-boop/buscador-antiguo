@@ -692,7 +692,9 @@ if mode=='Por palabras en Internet':
     st.stop()
 domain=st.text_input('Dominio o dirección de página','skinography.net')
 st.caption('Admite dominios y direcciones completas. Para una página concreta busca imágenes archivadas bajo su ruta; no incluye automáticamente imágenes alojadas en otras rutas.')
-a,b=st.slider('Años',1996,2026,(2016,2024))
+archive_year=datetime.now().year
+a,b=st.slider('Años',1996,archive_year,(1996,archive_year),key='archiveYears70All')
+st.caption('Por defecto se consultan todos los años. Acota el rango si conoces la fecha o quieres buscar más rápido.')
 BATCH=500
 ARQUIVO_BATCH=2000
 maximum=st.checkbox('Máxima cobertura',value=False)
@@ -806,6 +808,9 @@ def query_interval(source,domain,a,b):
     try:
         while True:
             params={'url':domain,'matchType':'prefix' if '/' in domain else 'domain','from':a,'to':b,'output':'json','limit':BATCH,'filter':['statuscode:200','mimetype:image/.*']}
+            if (a,b)==(1996,archive_year):
+                # An unrestricted CDX query includes images from the earliest captures.
+                params.pop('from'); params.pop('to')
             params['showResumeKey']='true'
             if resume: params['resumeKey']=resume
             r=archive_get(endpoint,params=params,timeout=(8,25),headers={'User-Agent':'BuscadorAntiguo/7.0'})
@@ -835,38 +840,64 @@ def query_interval(source,domain,a,b):
     except Exception as e: return out,f'Consulta incompleta: {type(e).__name__}'
 
 
+def archive_windows(first,last):
+    # Keep index requests bounded but avoid one network round trip per year.
+    while first<=last:
+        end=min(last,first+((5-first%5)%5))
+        yield first,end
+        first=end+1
+
+
+def archive_priority(row):
+    # Reorder only: small thumbnails and site graphics are never dropped.
+    path=unquote(urlparse(row[2]).path).casefold()
+    leaf=path.rsplit('/',1)[-1]
+    if re.search(r'(?:^|[-_])(?:favicon|logo|icon|spinner|loading|sprite)(?:[-_.]|$)',leaf) or re.search(r'/(?:icons?|assets)/',path):
+        return 2
+    if '/thumbs/' not in path and re.search(r'\.(?:jpe?g|webp|avif|heic)$',leaf):
+        return 0
+    return 1
+
+
 def archive_search(target, first, last, report):
     sources = ('Wayback Machine', 'Arquivo.pt')
     coverage = {source: {} for source in sources}
+    windows=[(first,last)] if (first,last)==(1996,archive_year) else list(archive_windows(first,last))
     rows, messages, done = [], [], 0
-    total = (last-first+1)*len(sources)
+    total = len(windows)*len(sources)
 
-    def fetch_year(source, year):
-        if year > first:
+    def label(pair):
+        left,right=pair
+        return str(left) if left==right else f'{left}–{right}'
+
+    def fetch_window(source, index):
+        if index:
             time.sleep(.6)  # Keep requests paced separately for each archive.
-        return query_interval(source,target,year,year)
+        return query_interval(source,target,*windows[index])
 
-    report(done,total,f'Consultando {first} en ambos archivos',[])
+    report(done,total,f'Consultando {label(windows[0])} en ambos archivos',[])
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        pending = {pool.submit(fetch_year,source,first): (source,first) for source in sources}
+        pending = {pool.submit(fetch_window,source,0): (source,0) for source in sources}
         while pending:
             ready,_ = concurrent.futures.wait(pending,return_when=concurrent.futures.FIRST_COMPLETED)
             for future in ready:
-                source,year = pending.pop(future)
+                source,index = pending.pop(future)
+                left,right=windows[index]
                 batch,status = future.result()
                 rows.extend(batch)
                 done += 1
-                coverage[source][year] = 'completado' if status.startswith('Fin de resultados') else 'incompleto'
-                messages.append(f'{source} {year}: {len(batch)} registros · {status}')
+                state = 'completado' if status.startswith('Fin de resultados') else 'incompleto'
+                coverage[source].update((year,state) for year in range(left,right+1))
+                messages.append(f'{source} {label(windows[index])}: {len(batch)} registros · {status}')
                 if any(code in status for code in ('HTTP 429','HTTP 403','HTTP 503')):
-                    coverage[source].update((skipped,'sin consultar') for skipped in range(year+1,last+1))
-                elif year<last:
-                    pending[pool.submit(fetch_year,source,year+1)] = (source,year+1)
-                waiting = ', '.join(f'{name} {y}' for name,y in sorted(pending.values()))
+                    coverage[source].update((year,'sin consultar') for year in range(right+1,last+1))
+                elif index+1<len(windows):
+                    pending[pool.submit(fetch_window,source,index+1)] = (source,index+1)
+                waiting = ', '.join(f'{name} {label(windows[i])}' for name,i in sorted(pending.values()))
                 message = f'{done}/{total} consultas terminadas · {len(rows)} registros'
                 if waiting:
                     message += ' · Pendiente: '+waiting
-                report(done,total,message,batch)
+                report(done,total,message,sorted(batch,key=archive_priority))
     return rows, messages, coverage
 
 
@@ -1039,6 +1070,7 @@ if 'rows' in st.session_state:
         rows=[row for row in rows if archive_phrase_matches(text_match,row)]
     if not result_maximum and st.checkbox('Agrupar capturas de la misma URL',value=False):
         rows=list({r[2]:r for r in rows}.values())
+    rows.sort(key=archive_priority)
     verify=st.checkbox('Verificar archivos de esta página (más lento)',value=False,key='archive_verify_max' if result_maximum else 'archive_verify_standard')
     st.subheader(f'{len(rows)} registros (verificación por página)')
     if not rows:
@@ -1093,7 +1125,6 @@ if 'rows' in st.session_state:
     displayed=0
     for i,r in enumerate(batch):
         data=images[i]
-        if verify and not data and not result_maximum: continue
         if data and not result_maximum:
             digest=hashlib.sha256(data).hexdigest()
             if digest in fingerprints: continue
@@ -1102,7 +1133,7 @@ if 'rows' in st.session_state:
         with cols[displayed%2]:
             if data: st.image(data)
             elif not verify: st.image(r[3])
-            if result_maximum:
+            if verify or result_maximum:
                 st.caption('Imagen legible en esta captura' if data else 'Referencia: no se pudo abrir la imagen' if verify else 'Referencia: imagen aún no verificada')
             favorite(r[3],r[2],f'fav-{start+i}')
             st.caption(f'{start+i+1} · {r[0]} · {r[1][:8]}')

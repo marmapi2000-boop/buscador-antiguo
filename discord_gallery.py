@@ -213,7 +213,29 @@ def setup_help():
         )
 
 
+def discord_native_search():
+    st.subheader("Buscador interno de Discord")
+    st.caption("No requiere bot ni clave de API. Utiliza tu cuenta de Discord y los canales de fotografía a los que tienes acceso autorizado.")
+    left, right = st.columns(2)
+    left.link_button("Abrir Discord", "https://discord.com/channels/@me", type="primary")
+    right.link_button("Explorar comunidades públicas", "https://discord.com/discovery")
+    st.markdown("**Desde el móvil:**\n"
+                "1. Abre Discord y entra en una comunidad fotográfica.\n"
+                "2. Pulsa la lupa y escribe las palabras que buscas.\n"
+                "3. En los filtros, elige el tipo de contenido de imagen o archivo.\n"
+                "4. Abre las publicaciones que coincidan.")
+    st.caption("En el ordenador también puedes usar el filtro has: y combinarlo con tus palabras.")
+    st.link_button("Ayuda oficial de búsqueda", "https://support.discord.com/hc/es/articles/115000468588")
+    st.info("Discord realiza la consulta y muestra sus resultados dentro de Discord. Esta opción no importa ni rastrea conversaciones, ni realiza una búsqueda universal de todos los servidores.")
+
+
 def show_discord_gallery():
+    option = st.radio("Modo de Discord", ["Buscador interno (sin bot)", "Galería autorizada (con bot)"],
+                      key="discord_access_mode")
+    if option == "Buscador interno (sin bot)":
+        st.session_state.pop("discord_gallery_page", None)
+        discord_native_search()
+        return
     st.subheader("Galería de Discord")
     st.caption("Busca en fotografías que el responsable de una galería autorizada ha publicado expresamente para compartir. No explora servidores ajenos ni mensajes privados.")
     token, guild_id, channel_id, publisher_id, key = [secret(n) for n in SECRET_NAMES]

@@ -80,8 +80,9 @@ def remote_json(endpoint, params):
 @st.cache_data(ttl=900,max_entries=180,show_spinner=False)
 def arquivo(q, page, images):
     endpoint = '/imagesearch' if images else '/textsearch'
-    params = {'q':q,'siteSearch':'flickr.com' if images else 'www.flickr.com',
-              'maxItems':PAGE_SIZE,'offset':page*PAGE_SIZE}
+    limit=PAGE_SIZE if images else 20
+    params={'q':q,'siteSearch':'flickr.com' if images else 'www.flickr.com','maxItems':limit}
+    if page: params['offset']=page*limit
     obj = remote_json(ARQUIVO+endpoint,params)
     key = 'responseItems' if images else 'response_items'
     records = obj.get(key)

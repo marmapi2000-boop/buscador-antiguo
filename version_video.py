@@ -50,7 +50,11 @@ def free_scene():
 
 
 st.title('🎬 Buscador Antiguo 8.0 experimental')
-mode = st.radio('Herramienta', ['IA generativa gratis', 'Crear escena con una foto', 'Animación GIF gratis (sin IA)'])
+mode = st.radio('Herramienta', ['IA generativa gratis', 'Crear escena con una foto', 'Animación GIF gratis (sin IA)', 'Galería de Discord'])
+if mode == 'Galería de Discord':
+    from discord_gallery import show_discord_gallery
+    show_discord_gallery()
+    st.stop()
 if mode == 'Crear escena con una foto':
     free_scene()
     st.stop()

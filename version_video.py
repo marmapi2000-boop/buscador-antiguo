@@ -49,11 +49,56 @@ def free_scene():
     st.markdown(f'[Abrir en Hugging Face si necesitas iniciar sesión]({SCENE_SPACE})')
 
 
+
+BOUDOIR_PRESETS = {
+    'Luz suave de ventana': (
+        'Edita esta foto de una persona adulta. Crea un retrato de boudoir '
+        'editorial no explícito junto a una ventana, con cortinas claras, '
+        'luz suave y un conjunto de satén opaco que cubra el cuerpo. '
+        'Conserva el rostro y la textura natural de la piel. Sin desnudos.'
+    ),
+    'Blanco y negro de estudio': (
+        'Edita esta foto de una persona adulta. Crea un retrato de boudoir '
+        'editorial no explícito en blanco y negro, con fondo oscuro, '
+        'iluminación lateral suave y una bata de terciopelo opaca y cerrada. '
+        'Conserva el rostro y la textura natural de la piel. Sin desnudos.'
+    ),
+    'Editorial con luz cálida': (
+        'Edita esta foto de una persona adulta. Crea un retrato editorial '
+        'no explícito con lámparas cálidas, un fondo elegante y una camisa '
+        'de seda opaca y abotonada. Mantén un encuadre de retrato y conserva '
+        'el rostro y la textura natural de la piel. Sin desnudos.'
+    ),
+}
+
+
+def free_boudoir():
+    st.subheader('Boudoir no explícito')
+    st.write('Elige un estilo de retrato para cambiar la luz, el fondo o el vestuario.')
+    style = st.selectbox('Estilo de retrato', list(BOUDOIR_PRESETS), key='boudoir_style')
+    st.caption('Copia este texto para usarlo en el editor:')
+    st.code(BOUDOIR_PRESETS[style], language=None, wrap_lines=True)
+    st.markdown('1. Copia el texto con el icono del recuadro.\n'
+                '2. Abre el editor y sube la foto. Pega el texto en **Prompt**.\n'
+                '3. Ejecuta la edición y descarga el resultado.')
+    st.caption('El Buscador no recibe la foto. Solo se envía al editor externo si la subes allí. '
+               'Hugging Face ofrece un cupo gratuito compartido; puede pedir inicio de sesión.')
+    authorized = st.checkbox('La foto es de una persona adulta y es mía o tengo su permiso para editarla.',
+                             key='boudoir_authorized')
+    if authorized:
+        st.link_button('Abrir editor boudoir a pantalla completa', SCENE_EDITOR,
+                       type='primary', use_container_width=True)
+        st.markdown(f'[Abrir en Hugging Face si necesitas iniciar sesión]({SCENE_SPACE})')
+
+
 st.title('🎬 Buscador Antiguo 8.0 experimental')
-mode = st.radio('Herramienta', ['IA generativa gratis', 'Crear escena con una foto', 'Animación GIF gratis (sin IA)', 'Galería de Discord'])
+mode = st.radio('Herramienta', ['IA generativa gratis', 'Crear escena con una foto', 'Boudoir no explícito', 'Animación GIF gratis (sin IA)', 'Galería de Discord'])
 if mode == 'Galería de Discord':
     from discord_gallery import show_discord_gallery
     show_discord_gallery()
+    st.stop()
+if mode == 'Boudoir no explícito':
+    free_boudoir()
     st.stop()
 if mode == 'Crear escena con una foto':
     free_scene()

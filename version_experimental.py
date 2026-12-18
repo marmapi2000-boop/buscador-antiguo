@@ -22,8 +22,12 @@ with st.sidebar:
 st.caption('Archivos históricos públicos · consulta por palabra, perfil o dominio')
 mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen','En alojamientos de archivos','Flickr en archivos','Archivo rápido'],horizontal=True)
 if mode=='Archivo rápido':
-    from archivo_rapido70 import show as show_archivo_rapido
-    show_archivo_rapido()
+    import archivo_rapido70
+    # Streamlit can retain this module across a GitHub update.
+    if not hasattr(archivo_rapido70, 'common_job'):
+        from importlib import reload
+        reload(archivo_rapido70)
+    archivo_rapido70.show()
     st.stop()
 if mode=='Flickr en archivos':
     from flickr_archive70 import show as show_flickr_archive

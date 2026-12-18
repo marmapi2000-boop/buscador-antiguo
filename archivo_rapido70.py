@@ -4,6 +4,8 @@ from html.parser import HTMLParser
 from io import BytesIO
 from queue import Empty, Queue
 import hashlib
+import json
+from html import unescape
 import re
 import sqlite3
 import time
@@ -16,9 +18,10 @@ import streamlit as st
 WAY = 'https://web.archive.org'
 ARQ = 'https://arquivo.pt'
 HEADERS = {'User-Agent': 'BuscadorAntiguo/7.0 (public archives)'}
-WAIT = (4, 9)
+WAIT = (7, 10)
 PAGE = 12
-FONTS = ('Arquivo.pt', 'Wayback Machine')
+FONTS = ('Arquivo.pt', 'Wayback Machine', 'Common Crawl')
+BNE = 'https://bnelab.bne.es/dato/archivo-de-la-web-espanola/'
 RASTER = re.compile(r'\.(?:png|jpe?g|webp|gif|avif|bmp|tiff?)(?:$|\?)', re.I)
 CAPTURE = re.compile(r'^/(?:web|wayback|noFrame/replay)/(\d{8,14})(?:[a-z_]+)?/(https?://.+)$')
 SCOPE = re.compile(r'^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$', re.I)
@@ -145,6 +148,8 @@ def remember(db, row):
                               (row[0], row[2])).fetchone()
         if existing:
             ident, state, old_saved, old_page = existing
+            if row[3] and not old_saved:
+                db.execute('UPDATE photo SET saved=?,stamp=? WHERE id=?',(row[3],row[1],ident))
             if row[4] and not old_page:
                 db.execute('UPDATE photo SET page=?, page_orig=?, title=?, context=? WHERE id=?',
                            (row[4], row[7], row[5], row[6], ident))
@@ -212,6 +217,98 @@ def arq_rows(q, scope, batch):
                      if text(it.get(x))), '')
         yield record(FONTS[0], str(it.get('imgTstamp', '')), orig, saved, page, name,
                      it.get('pageTitle', ''), page_orig)
+
+
+def arquivo_pages(q, scope, batch, queue):
+    """Use public full-text results and read two archived HTML pages per batch."""
+    params = {'q':q,'maxItems':12,'offset':12*batch,'type':'html'}
+    if scope:
+        params['siteSearch'] = scope.partition('/')[0]
+    doc = bounded(ARQ+'/textsearch', 450_000, params=params)
+    if not doc:
+        raise ValueError('Respuesta incompleta de Arquivo.pt')
+    results = []
+    for it in json.loads(doc).get('response_items',[]):
+        origin = it.get('originalURL')
+        stamp = str(it.get('tstamp',''))
+        link = archive_url(it.get('linkToArchive'),'arquivo.pt')
+        raw = archive_url(it.get('linkToOriginalFile'),'arquivo.pt')
+        if not (link and in_scope(origin,scope) and re.fullmatch(r'\d{14}',stamp)
+                and 'html' in str(it.get('mimeType','')).lower()):
+            continue
+        description = unescape(re.sub(r'<[^>]+>', ' ', str(it.get('snippet',''))))
+        results.append((origin, stamp, link, raw, it.get('title',''), description))
+    queue.put(('rows',[record(FONTS[0],t,u,'',link,title,summary,u)
+                       for u,t,link,_,title,summary in results]))
+    for origin, stamp, link, raw, title, summary in results[:2]:
+        if not raw:
+            continue
+        data = bounded(raw,1_600_000,expected='text/html',follow_archive=True)
+        if not data:
+            continue
+        g = Gallery()
+        g.feed(data.decode('utf-8','replace'))
+        images = []
+        for ref, alt in g.images[:45]:
+            orig = urljoin(origin,ref).split('#',1)[0]
+            if not web_url(orig,old_port=True):
+                continue
+            candidate = archive_url(orig,'arquivo.pt')
+            if candidate:
+                parts = urlsplit(candidate)
+                capture = CAPTURE.fullmatch(parts.path)
+                orig = capture[2]+('?' + parts.query if parts.query else '')
+            else:
+                candidate = archive_url(ARQ+'/wayback/'+stamp+'im_/'+orig,'arquivo.pt')
+            if candidate:
+                images.append(record(FONTS[0],stamp,orig,candidate,link,alt or title,summary,origin))
+        if images:
+            queue.put(('rows',images))
+
+
+def arquivo_domain(scope,batch,queue):
+    # The Arquivo CDX endpoint does not support a numeric offset. Walk distinct date intervals.
+    last = time.gmtime().tm_year
+    if batch and last-3*(batch-1)<1996:
+        return
+    params = {'url':scope,'output':'json','matchType':'prefix' if '/' in scope else 'domain',
+              'filter':['=status:200','~mime:image/.*'],'limit':80,'collapse':'urlkey'}
+    if batch:
+        hi=last-3*(batch-1)
+        params.update({'from':max(1996,hi-2),'to':hi})
+    doc = bounded(ARQ+'/wayback/cdx',600_000,params=params)
+    if not doc:
+        return
+    rows = []
+    for line in doc.splitlines():
+        if not line.strip():
+            continue
+        it = json.loads(line)
+        orig,t = it.get('url') or it.get('original'),str(it.get('timestamp',''))
+        if not in_scope(orig,scope) or not re.fullmatch(r'\d{14}',t):
+            continue
+        saved = archive_url(ARQ+'/wayback/'+t+'im_/'+orig,'arquivo.pt')
+        if saved:
+            rows.append(record(FONTS[0],t,orig,saved))
+    if rows:
+        queue.put(('scoped-rows',rows))
+
+
+def common_job(scope,batch,queue):
+    import archivo_common70 as cc
+    try:
+        index, records = cc.records_for(scope,batch)
+        rows = [record(FONTS[2],str(it['timestamp']),it['url'],it['stored_range'],index)
+                for it in records if in_scope(it.get('url'),scope)
+                and re.fullmatch(r'\d{14}',str(it.get('timestamp','')))]
+        queue.put(('rows',rows))
+        if index:
+            release = re.search(r'CC-MAIN-(\d{4}-\d{2})',index)
+            if release:
+                queue.put(('info','Common Crawl: muestra del índice '+release[1].replace('-','/ semana ')+'.'))
+        return ''
+    except (requests.RequestException, ValueError, TypeError, OSError) as exc:
+        return error_label(exc)
 
 
 def cdx(scope, *, kind, cursor='', limit=WAY_PAGE, page_number=0):
@@ -364,10 +461,14 @@ def error_label(exc):
 
 def preview(row):
     saved, original = row[4], row[3]
-    if not (archive_url(saved,'web.archive.org') or archive_url(saved,'arquivo.pt')):
-        return 'referencia', None, None
     try:
-        data = bounded(saved, 2_000_000, expected='image/', follow_archive=True, time_limit=9)
+        if row[1] == FONTS[2]:
+            from archivo_common70 import payload
+            data = payload(saved, original)
+        elif archive_url(saved,'web.archive.org') or archive_url(saved,'arquivo.pt'):
+            data = bounded(saved, 2_000_000, expected='image/', follow_archive=True, time_limit=9)
+        else:
+            return 'referencia', None, None
         if not data:
             return 'referencia', None, None
         with Image.open(BytesIO(data)) as photo:
@@ -397,7 +498,7 @@ def preview(row):
         if error.response is not None and error.response.status_code in (403,429,503):
             return 'restricted', None, str(error.response.status_code)
         return 'referencia', None, None
-    except (requests.RequestException, ValueError, OSError, Image.DecompressionBombError):
+    except (requests.RequestException, ValueError, OSError, EOFError, Image.DecompressionBombError):
         return 'referencia', None, None
 
 
@@ -414,16 +515,29 @@ def send_arq(q, scope, batch, queue):
         return error_label(e)
 
 
+def reply_arq(job, *args):
+    try:
+        job(*args)
+        return ''
+    except (requests.RequestException,ValueError,TypeError) as e:
+        return error_label(e)
+
+
 def launch(snapshot, q, scope, mode):
     snapshot.update(queue=Queue(), workers={}, checks={}, checked=set(), errors=[], state=mode)
     job = snapshot['queue']
     if mode == 'search':
         batch = snapshot['batch']
         if q:
-            snapshot['workers'][FONTS[0]] = pool().submit(send_arq, q, scope, batch, job)
+            snapshot['workers'][FONTS[0]+' · imágenes'] = pool().submit(send_arq, q, scope, batch, job)
+            snapshot['workers'][FONTS[0]+' · páginas'] = pool().submit(
+                reply_arq,arquivo_pages,q,scope,batch,job)
         if scope:
+            snapshot['workers'][FONTS[0]+' · capturas por URL'] = pool().submit(
+                reply_arq,arquivo_domain,scope,batch,job)
             snapshot['workers'][FONTS[1]] = pool().submit(
                 way_job, scope, batch, snapshot['way'], job)
+            snapshot['workers'][FONTS[2]] = pool().submit(common_job,scope,batch,job)
 
 
 def read_job(snapshot, db, q, scope):
@@ -442,10 +556,12 @@ def read_job(snapshot, db, q, scope):
             kind, body = snapshot['queue'].get_nowait()
             if kind == 'way-state':
                 snapshot['way'] = body
-            elif kind == 'rows':
+            elif kind == 'info':
+                snapshot.setdefault('info',set()).add(body)
+            elif kind in ('rows', 'scoped-rows'):
                 for row in body:
                     ident = remember(db, row)
-                    if row[0] == FONTS[0]:
+                    if row[0] == FONTS[0] and kind == 'rows':
                         snapshot['ids'].add(ident)
     except Empty:
         pass
@@ -477,7 +593,7 @@ def read_job(snapshot, db, q, scope):
             ident, source = row[:2]
             if row[9] != 'referencia' or not row[4] or source in snapshot['blocked']:
                 continue
-            if any(e.startswith(source) and f'HTTP {code}' in e
+            if any(e.startswith(source+':') and f'HTTP {code}' in e
                    for e in snapshot['errors'] for code in (403,429,503)):
                 snapshot['blocked'].add(source)
                 continue
@@ -510,6 +626,8 @@ def display(snapshot, db, q, scope):
         st.write(status)
     if snapshot['errors']:
         st.warning('Cobertura parcial. ' + ' · '.join(snapshot['errors']))
+    for info in sorted(snapshot.get('info',())):
+        st.caption(info)
     if not rows:
         if snapshot['state'] == 'done':
             st.caption('No hay coincidencias verificadas en esta tanda. No significa que la foto no exista.')
@@ -542,15 +660,23 @@ def display(snapshot, db, q, scope):
                                 st.image(thumb[0], width='stretch')
                         st.text(x[6])
                         st.caption(' · '.join(filter(None,(x[1],date_label(x[2])))))
-                        if x[4]:
-                            st.link_button('Abrir copia archivada' if i < 2 else 'Comprobar enlace', x[4])
-                        if x[5]:
-                            st.link_button('Abrir página archivada', x[5])
+                        if x[1] == FONTS[2]:
+                            if thumb := db.execute('SELECT thumb FROM photo WHERE id=?',(x[0],)).fetchone():
+                                if thumb[0]:
+                                    st.download_button('Descargar miniatura',thumb[0],file_name='imagen-archivada.jpg',
+                                                       mime='image/jpeg',key=f"fast_cc_{snapshot['token']}_{x[0]}")
+                            if x[5]:
+                                st.link_button('Ver registro de Common Crawl', x[5])
+                        else:
+                            if x[4]:
+                                st.link_button('Abrir copia archivada' if i < 2 else 'Comprobar enlace', x[4])
+                            if x[5]:
+                                st.link_button('Abrir página archivada', x[5])
 
 
 def show():
     st.subheader('Archivo rápido')
-    st.caption('Busca en archivos públicos por palabra, alias o dominio. Todos los años, sin frase exacta.')
+    st.caption('Busca en archivos públicos por palabra, alias o dominio. Sin frase exacta. La cobertura depende de cada archivo.')
     with st.form('fast_archive_start'):
         word = st.text_input('Palabra o alias', max_chars=120, placeholder='Ej.: Lisboa')
         target = st.text_input('Dominio o URL de perfil (opcional)', max_chars=240,
@@ -579,10 +705,24 @@ def show():
                 ctx['history'].pop(next(iter(ctx['history'])))
             launch(data,q,scope,'search')
     if ctx['selected'] is None:
-        st.caption('Con solo una palabra se consulta Arquivo.pt. Añade un perfil o dominio para incluir Wayback.')
+        st.caption('Por palabra: imágenes y páginas de Arquivo.pt. Con un dominio o perfil: también Wayback y muestras de Common Crawl.')
         return
     q,scope = ctx['selected']
     data = ctx['history'][q,scope]
+    with st.expander('Otros buscadores y archivos'):
+        st.caption('Estos buscadores sirven para descubrir enlaces. Sus resultados no se cuentan como fotos archivadas.')
+        host, _, section = scope.partition('/')
+        hint = q or (unquote(section.rsplit('/',1)[-1]) if section else '')
+        query = ' '.join(filter(None,(hint, 'site:'+host if host else '')))
+        from urllib.parse import urlencode
+        for label, base, param, extras in (
+                ('Google España','https://www.google.es/search','q',{}),
+                ('Bing','https://www.bing.com/images/search','q',{}),
+                ('DuckDuckGo','https://duckduckgo.com/','q',{'ia':'images','iax':'images'}),
+                ('Brave Search','https://search.brave.com/images','q',{})):
+            st.link_button(label,base+'?'+urlencode({param:query,**extras}))
+        st.link_button('España · colecciones del Archivo de la Web Española (BNE)',BNE)
+        st.caption('Las copias de las recolecciones masivas de la BNE se consultan en sus instalaciones.')
     if data['state'] == 'done':
         st.caption('Índice privado de esta sesión. Las consultas nuevas tardan más que las repetidas.')
         col1,col2=st.columns(2)
@@ -593,6 +733,10 @@ def show():
         with col2:
             if st.button('Comprobar más imágenes', key='fast_archive_verify'):
                 launch(data,q,scope,'verify')
+        if data['errors'] and st.button('Reintentar esta tanda',key='fast_archive_retry'):
+            data['blocked'].clear()
+            data['attempted'].clear()
+            launch(data,q,scope,'search')
     @st.fragment(run_every=1.5 if data['state'] != 'done' else None)
     def results():
         display(data,ctx['db'],q,scope)

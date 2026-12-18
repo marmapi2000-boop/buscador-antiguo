@@ -19,7 +19,7 @@ with st.sidebar:
     for url,title in st.session_state.favorites.items(): st.link_button(title or 'Fotografía',url)
     st.download_button('Exportar historial y favoritos',json.dumps({'history':st.session_state.history,'favorites':st.session_state.favorites},ensure_ascii=False),file_name='buscador.json')
 
-st.caption('Archivos históricos públicos · sin tope propio de resultados')
+st.caption('Archivos históricos públicos · consulta por palabra, perfil o dominio')
 mode=st.radio('Modo de búsqueda',['Por dominio (6.2)','Por palabras en Internet','Por imagen','En alojamientos de archivos','Flickr en archivos','Archivo rápido'],horizontal=True)
 if mode=='Archivo rápido':
     from archivo_rapido70 import show as show_archivo_rapido

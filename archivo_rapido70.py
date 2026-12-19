@@ -19,6 +19,7 @@ WAY = 'https://web.archive.org'
 ARQ = 'https://arquivo.pt'
 HEADERS = {'User-Agent': 'BuscadorAntiguo/7.0 (public archives)'}
 WAIT = (7, 10)
+QUICK_WAIT = 5
 PAGE = 12
 FONTS = ('Arquivo.pt', 'Wayback Machine', 'Common Crawl')
 BNE = 'https://bnelab.bne.es/dato/archivo-de-la-web-espanola/'
@@ -92,7 +93,12 @@ def bounded(url, limit, *, params=None, expected=None, follow_archive=False,
     host = p.hostname
     deadline = time.monotonic() + time_limit
     for _ in range(3):
-        with requests.get(url, params=params, headers=HEADERS, timeout=WAIT, stream=True,
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise requests.Timeout('Plazo del archivo agotado')
+        timeout = requests.adapters.TimeoutSauce(
+            total=remaining, connect=min(WAIT[0], remaining), read=min(WAIT[1], remaining))
+        with requests.get(url, params=params, headers=HEADERS, timeout=timeout, stream=True,
                           allow_redirects=False) as response:
             if follow_archive and response.is_redirect:
                 new = archive_url(urljoin(url, response.headers['Location']), host)
@@ -107,7 +113,9 @@ def bounded(url, limit, *, params=None, expected=None, follow_archive=False,
             data = bytearray()
             for chunk in response.iter_content(64 * 1024):
                 data.extend(chunk)
-                if len(data) > limit or time.monotonic() > deadline:
+                if time.monotonic() > deadline:
+                    raise requests.Timeout('Plazo del archivo agotado')
+                if len(data) > limit:
                     return None
             return bytes(data)
     return None
@@ -198,12 +206,12 @@ def search(db, q, scope, provider_ids=()):
         yield r
 
 
-def arq_rows(q, scope, batch):
+def arq_rows(q, scope, batch, *, time_limit=12):
     import json
     params = {'q': q, 'maxItems': ARQ_PAGE, 'offset': batch * ARQ_PAGE}
     if scope:
         params['siteSearch'] = scope.partition('/')[0]
-    data = bounded(ARQ + '/imagesearch', 900_000, params=params)
+    data = bounded(ARQ + '/imagesearch', 900_000, params=params, time_limit=time_limit)
     if not data:
         raise ValueError('No se pudo leer la respuesta de Arquivo.pt')
     obj = json.loads(data)
@@ -219,12 +227,12 @@ def arq_rows(q, scope, batch):
                      it.get('pageTitle', ''), page_orig)
 
 
-def arquivo_pages(q, scope, batch, queue):
+def arquivo_pages(q, scope, batch, queue, quick=False):
     """Use public full-text results and read two archived HTML pages per batch."""
     params = {'q':q,'maxItems':12,'offset':12*batch,'type':'html'}
     if scope:
         params['siteSearch'] = scope.partition('/')[0]
-    doc = bounded(ARQ+'/textsearch', 450_000, params=params)
+    doc = bounded(ARQ+'/textsearch', 450_000, params=params, time_limit=QUICK_WAIT if quick else 12)
     if not doc:
         raise ValueError('Respuesta incompleta de Arquivo.pt')
     results = []
@@ -240,6 +248,8 @@ def arquivo_pages(q, scope, batch, queue):
         results.append((origin, stamp, link, raw, it.get('title',''), description))
     queue.put(('rows',[record(FONTS[0],t,u,'',link,title,summary,u)
                        for u,t,link,_,title,summary in results]))
+    if quick:
+        return
     for origin, stamp, link, raw, title, summary in results[:2]:
         if not raw:
             continue
@@ -266,7 +276,7 @@ def arquivo_pages(q, scope, batch, queue):
             queue.put(('rows',images))
 
 
-def arquivo_domain(scope,batch,queue):
+def arquivo_domain(scope,batch,queue,quick=False):
     # The Arquivo CDX endpoint does not support a numeric offset. Walk distinct date intervals.
     last = time.gmtime().tm_year
     if batch and last-3*(batch-1)<1996:
@@ -276,7 +286,9 @@ def arquivo_domain(scope,batch,queue):
     if batch:
         hi=last-3*(batch-1)
         params.update({'from':max(1996,hi-2),'to':hi})
-    doc = bounded(ARQ+'/wayback/cdx',600_000,params=params)
+    doc = bounded(ARQ+'/wayback/cdx',600_000,params=params,time_limit=QUICK_WAIT if quick else 12)
+    if doc is None:
+        raise ValueError('Respuesta incompleta de Arquivo.pt')
     if not doc:
         return
     rows = []
@@ -311,7 +323,7 @@ def common_job(scope,batch,queue):
         return error_label(exc)
 
 
-def cdx(scope, *, kind, cursor='', limit=WAY_PAGE, page_number=0):
+def cdx(scope, *, kind, cursor='', limit=WAY_PAGE, page_number=0, quick=False):
     import json
     if kind == 'galería':
         params = dict(url=scope, matchType='exact', output='json', fl='timestamp,original',
@@ -325,7 +337,9 @@ def cdx(scope, *, kind, cursor='', limit=WAY_PAGE, page_number=0):
                       collapse='urlkey')
         if cursor:
             params['resumeKey'] = cursor
-    data = bounded(WAY + '/cdx/search/cdx', 600_000, params=params)
+    data = bounded(WAY + '/cdx/search/cdx', 600_000, params=params, time_limit=QUICK_WAIT if quick else 12)
+    if data is None:
+        raise ValueError('Respuesta incompleta de Wayback')
     if not data:
         return [], ''
     result = json.loads(data)
@@ -451,6 +465,30 @@ def way_job(scope, batch, state, queue):
     return ' · '.join(dict.fromkeys(errors))
 
 
+def way_index_job(scope, batch, state, queue, gallery=False):
+    """Query one public index; never open captures or download thumbnails here."""
+    cursor, _, _ = state
+    try:
+        if gallery:
+            root = scope if '/' in scope else scope + '/'
+            captures, _ = cdx(root, kind='galería', limit=5, page_number=batch, quick=True)
+            queue.put(('rows', [
+                record(FONTS[1], t, u, page=WAY+'/web/'+t+'/'+u,
+                       title='Página archivada', page_orig=u) for t, u in captures
+            ]))
+            queue.put(('way-gallery', len(captures) < 5))
+        else:
+            captures, next_cursor = cdx(scope, kind='imagen', cursor=cursor, quick=True)
+            queue.put(('rows', [record(FONTS[1], t, u, replay(t,u)) for t,u in captures]))
+            done = not next_cursor or next_cursor == cursor
+            queue.put(('way-assets', (next_cursor, done)))
+            if done and len(captures) >= WAY_PAGE:
+                return 'El índice de imágenes no ofreció un cursor utilizable.'
+        return ''
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        return error_label(exc)
+
+
 def error_label(exc):
     if isinstance(exc, requests.HTTPError) and exc.response is not None:
         return 'Respuesta del archivo HTTP ' + str(exc.response.status_code)
@@ -507,9 +545,9 @@ def pool():
     return ThreadPoolExecutor(max_workers=8, thread_name_prefix='archivo-publico')
 
 
-def send_arq(q, scope, batch, queue):
+def send_arq(q, scope, batch, queue, quick=False):
     try:
-        queue.put(('rows', list(arq_rows(q,scope,batch))))
+        queue.put(('rows', list(arq_rows(q,scope,batch,time_limit=QUICK_WAIT if quick else 12))))
         return ''
     except (requests.RequestException, ValueError, TypeError) as e:
         return error_label(e)
@@ -528,16 +566,27 @@ def launch(snapshot, q, scope, mode):
     job = snapshot['queue']
     if mode == 'search':
         batch = snapshot['batch']
+        quick = snapshot.get('quick', False)
+        snapshot['way-at-start'] = snapshot['way']
         if q:
-            snapshot['workers'][FONTS[0]+' · imágenes'] = pool().submit(send_arq, q, scope, batch, job)
+            snapshot['workers'][FONTS[0]+' · imágenes'] = pool().submit(send_arq, q, scope, batch, job, quick)
             snapshot['workers'][FONTS[0]+' · páginas'] = pool().submit(
-                reply_arq,arquivo_pages,q,scope,batch,job)
+                reply_arq,arquivo_pages,q,scope,batch,job,quick)
         if scope:
             snapshot['workers'][FONTS[0]+' · capturas por URL'] = pool().submit(
-                reply_arq,arquivo_domain,scope,batch,job)
-            snapshot['workers'][FONTS[1]] = pool().submit(
-                way_job, scope, batch, snapshot['way'], job)
-            snapshot['workers'][FONTS[2]] = pool().submit(common_job,scope,batch,job)
+                reply_arq,arquivo_domain,scope,batch,job,quick)
+            if quick:
+                _, gallery_done, assets_done = snapshot['way']
+                if not assets_done:
+                    snapshot['workers'][FONTS[1]+' · imágenes'] = pool().submit(
+                        way_index_job,scope,batch,snapshot['way'],job)
+                if not gallery_done:
+                    snapshot['workers'][FONTS[1]+' · páginas'] = pool().submit(
+                        way_index_job,scope,batch,snapshot['way'],job,True)
+            else:
+                snapshot['workers'][FONTS[1]] = pool().submit(
+                    way_job, scope, batch, snapshot['way'], job)
+                snapshot['workers'][FONTS[2]] = pool().submit(common_job,scope,batch,job)
 
 
 def read_job(snapshot, db, q, scope):
@@ -556,6 +605,12 @@ def read_job(snapshot, db, q, scope):
             kind, body = snapshot['queue'].get_nowait()
             if kind == 'way-state':
                 snapshot['way'] = body
+            elif kind == 'way-gallery':
+                cursor, _, assets_done = snapshot['way']
+                snapshot['way'] = (cursor, body, assets_done)
+            elif kind == 'way-assets':
+                _, gallery_done, _ = snapshot['way']
+                snapshot['way'] = (body[0], gallery_done, body[1])
             elif kind == 'info':
                 snapshot.setdefault('info',set()).add(body)
             elif kind in ('rows', 'scoped-rows'):
@@ -585,7 +640,8 @@ def read_job(snapshot, db, q, scope):
             except Exception:
                 pass  # The unverified reference stays visible.
             del snapshot['checks'][ident]
-    budget = 18
+    # In quick search, results are links first; verification is an explicit action.
+    budget = 0 if snapshot.get('quick') and snapshot['state'] == 'search' else 18
     available = min(3-len(snapshot['checks']), budget-len(snapshot['checked']))
     if available > 0:
         rows = search(db, q, scope, snapshot['ids'])
@@ -621,7 +677,8 @@ def display(snapshot, db, q, scope):
     status = (f'{len(verified)} copias archivadas verificadas · '
               f'{len(live)} originales de imagen aún públicos · {len(refs)} referencias')
     if snapshot['state'] != 'done':
-        st.info('Ampliando el índice y comprobando imágenes… ' + status)
+        action = 'Consultando índices… ' if snapshot.get('quick') and snapshot['state'] == 'search' else 'Ampliando el índice y comprobando imágenes… '
+        st.info(action + status)
     else:
         st.write(status)
     if snapshot['errors']:
@@ -632,8 +689,12 @@ def display(snapshot, db, q, scope):
         if snapshot['state'] == 'done':
             st.caption('No hay coincidencias verificadas en esta tanda. No significa que la foto no exista.')
         return
-    tabs = st.tabs(['Copias archivadas', 'Originales aún públicos', 'Referencias sin foto comprobada'])
-    for (i, section), tab in zip(enumerate((verified,live,refs)),tabs):
+    names = ['Copias archivadas', 'Originales aún públicos', 'Referencias sin foto comprobada']
+    sections = (verified,live,refs)
+    order = (2,0,1) if snapshot.get('quick') and not (verified or live) else (0,1,2)
+    tabs = st.tabs([names[i] for i in order])
+    for i, tab in zip(order,tabs):
+        section = sections[i]
         with tab:
             if i == 0:
                 st.caption('Se abrió una copia en el archivo. No implica que el original esté borrado.')
@@ -681,6 +742,8 @@ def show():
         word = st.text_input('Palabra o alias', max_chars=120, placeholder='Ej.: Lisboa')
         target = st.text_input('Dominio o URL de perfil (opcional)', max_chars=240,
                                placeholder='Ej.: www.flickr.com/photos/jorgedeandres/')
+        quick = st.checkbox('Modo exprés de archivos', value=True,
+                            help='Primero muestra enlaces de Wayback y Arquivo.pt. Para buscar también dentro de galerías y probar Common Crawl, desactívalo.')
         submit = st.form_submit_button('Buscar en archivos')
     ctx = st.session_state.get('__fast_archive70')
     if ctx is None:
@@ -695,20 +758,20 @@ def show():
         except ValueError as exc:
             st.warning(str(exc))
             return
-        key = (q,scope)
+        key = (q,scope,quick)
         ctx['selected'] = key
         if key not in ctx['history']:
             data = dict(batch=0,way=('',False,False),ids=set(),attempted=set(),
-                        blocked=set(), token=time.monotonic_ns())
+                        blocked=set(), token=time.monotonic_ns(),quick=quick)
             ctx['history'][key] = data
             if len(ctx['history']) > 20:
                 ctx['history'].pop(next(iter(ctx['history'])))
             launch(data,q,scope,'search')
     if ctx['selected'] is None:
-        st.caption('Por palabra: imágenes y páginas de Arquivo.pt. Con un dominio o perfil: también Wayback y muestras de Common Crawl.')
+        st.caption('Exprés: enlaces sin esperar a cargar miniaturas. Modo completo: explora galerías, verifica imágenes y consulta muestras de Common Crawl.')
         return
-    q,scope = ctx['selected']
-    data = ctx['history'][q,scope]
+    q,scope,*_ = ctx['selected']
+    data = ctx['history'][ctx['selected']]
     with st.expander('Otros buscadores y archivos'):
         st.caption('Estos buscadores sirven para descubrir enlaces. Sus resultados no se cuentan como fotos archivadas.')
         host, _, section = scope.partition('/')
@@ -725,6 +788,8 @@ def show():
         st.caption('Las copias de las recolecciones masivas de la BNE se consultan en sus instalaciones.')
     if data['state'] == 'done':
         st.caption('Índice privado de esta sesión. Las consultas nuevas tardan más que las repetidas.')
+        if data.get('quick'):
+            st.caption('Son referencias del índice, no imágenes verificadas. Pulsa «Comprobar más imágenes» para cargar miniaturas.')
         col1,col2=st.columns(2)
         with col1:
             if st.button('Consultar otra tanda', key='fast_archive_more'):
@@ -736,6 +801,8 @@ def show():
         if data['errors'] and st.button('Reintentar esta tanda',key='fast_archive_retry'):
             data['blocked'].clear()
             data['attempted'].clear()
+            if data.get('quick'):
+                data['way'] = data.get('way-at-start',data['way'])
             launch(data,q,scope,'search')
     @st.fragment(run_every=1.5 if data['state'] != 'done' else None)
     def results():

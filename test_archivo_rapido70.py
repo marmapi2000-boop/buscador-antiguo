@@ -101,6 +101,62 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(cursor,'abc123')
         self.assertEqual(api.call_args.kwargs['params']['resumeKey'],'before')
 
+    def test_express_asset_index_does_not_download_images(self):
+        from queue import Queue
+        q = Queue()
+        with patch.object(a,'cdx',return_value=([(STAMP,ORIG)],'next')) as index, \
+                patch.object(a,'from_gallery') as gallery:
+            self.assertEqual(a.way_index_job('example.org',0,('prior',False,False),q),'')
+            index.assert_called_once_with('example.org',kind='imagen',cursor='prior',quick=True)
+            gallery.assert_not_called()
+        kind, rows = q.get_nowait()
+        self.assertEqual(kind,'rows')
+        self.assertEqual(rows[0][3],a.replay(STAMP,ORIG))
+        self.assertEqual(q.get_nowait(),('way-assets',('next',False)))
+
+    def test_express_gallery_keeps_page_link_without_claiming_image(self):
+        from queue import Queue
+        q = Queue()
+        origin='https://example.org/galeria/'
+        with patch.object(a,'cdx',return_value=([(STAMP,origin)],'')):
+            self.assertEqual(a.way_index_job('example.org/galeria',0,('',False,False),q,True),'')
+        kind, rows = q.get_nowait()
+        self.assertEqual(kind,'rows')
+        self.assertEqual(rows[0][3],'')
+        self.assertIn(origin,rows[0][4])
+        self.assertEqual(q.get_nowait(),('way-gallery',True))
+
+    def test_express_results_remain_visible_without_preview(self):
+        from queue import Queue
+        job=Queue()
+        job.put(('rows',[ROW]))
+        job.put(('way-assets',('next',False)))
+        job.put(('way-gallery',True))
+        state=dict(workers={},queue=job,checks={},checked=set(),attempted=set(),
+                   errors=[],blocked=set(),ids=set(),quick=True,state='search',way=('',False,False))
+        db=a.open_index()
+        with patch.object(a,'pool') as pool:
+            self.assertFalse(a.read_job(state,db,'','example.org'))
+            pool.assert_not_called()
+        self.assertEqual(state['way'],('next',True,False))
+        self.assertEqual(list(a.search(db,'','example.org'))[0][9],'referencia')
+
+    def test_express_launch_queries_both_indices_without_common_crawl(self):
+        state=dict(batch=0,way=('',False,False),quick=True)
+        with patch.object(a,'pool') as pool:
+            a.launch(state,'','example.org','search')
+            functions=[call.args[0] for call in pool.return_value.submit.call_args_list]
+        self.assertEqual(functions.count(a.way_index_job),2)
+        self.assertIn(a.reply_arq,functions)
+        self.assertNotIn(a.common_job,functions)
+
+    def test_unreadable_cdx_does_not_mark_coverage_complete(self):
+        from queue import Queue
+        q=Queue()
+        with patch.object(a,'bounded',return_value=None):
+            self.assertIn('incompleta',a.way_index_job('example.org',0,('',False,False),q))
+        self.assertTrue(q.empty())
+
     def test_gallery_indexes_photo_captions_and_next_pages(self):
         html = b'<title>Excursion a Lisboa</title><img data-defer-src="/fotos/torre.jpg" alt="Mirador"><a href="?page=2" rel="next">Next</a>'
         with patch.object(a,'bounded',return_value=html):
